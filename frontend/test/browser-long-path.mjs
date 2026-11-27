@@ -47,10 +47,12 @@ export async function runLongPathRegression() {
 }
 
 // Run at 800×500. The view is populated entirely in memory.
-export function runLongVaultRegression() {
+export async function runLongVaultRegression() {
   const view = createShellView({ document });
   const name = ' '.repeat(100);
-  view.setVault({ name, files: [{ path: 'note.md', name: 'note.md' }] });
+  const api = { openVault: async () => ({ ok: true, vault: { name, files: [{ path: 'note.md', name: 'note.md' }] } }), writeNote: async () => ({ ok: false }) };
+  const controller = createVaultController({ document, view, api });
+  await controller.openVault();
   const q = id => document.querySelector(`[data-testid="${id}"]`);
   const sidebar = q('sidebar'), title = q('vault-title');
   const button = q('open-vault-button'), list = q('file-list');
@@ -74,6 +76,17 @@ export function runLongVaultRegression() {
   }
   check(title.tabIndex === 0, 'vault title is keyboard focusable');
   check(title.scrollHeight > title.clientHeight && getComputedStyle(title).overflowY === 'auto', 'full vault title is scrollable');
-  const geometry = { sidebar: [sidebar.clientHeight, sidebar.scrollHeight], title: [title.clientHeight, title.scrollHeight], button: button.getBoundingClientRect().toJSON(), list: list.getBoundingClientRect().toJSON() };
-  return { errors, geometry, encodedLength: title.textContent.length, finish: () => view.destroy() };
+  const shell = document.querySelector('.app-shell');
+  const editor = document.querySelector('.editor');
+  const empty = document.querySelector('.empty-state');
+  const status = q('status-text');
+  check(shell.getBoundingClientRect().width <= innerWidth + 1, 'shell fits viewport width');
+  check(editor.getBoundingClientRect().right <= innerWidth + 1, 'editor fits viewport width');
+  check(empty.getBoundingClientRect().right <= innerWidth + 1, 'empty state fits viewport width');
+  check(status.textContent.includes(displayPath(name)) && status.title === status.textContent, 'status retains full name for hover');
+  check(status.tabIndex === 0, 'status remains keyboard focusable');
+  const geometry = { shell: shell.getBoundingClientRect().toJSON(), editor: editor.getBoundingClientRect().toJSON(), empty: empty.getBoundingClientRect().toJSON(), sidebar: [sidebar.clientHeight, sidebar.scrollHeight], title: [title.clientHeight, title.scrollHeight], button: button.getBoundingClientRect().toJSON(), list: list.getBoundingClientRect().toJSON() };
+  status.focus();
+  check(getComputedStyle(status).whiteSpace === 'normal' && status.scrollWidth <= status.clientWidth + 1, 'focused status wraps without horizontal overflow');
+  return { errors, geometry, encodedLength: title.textContent.length, finish: () => { controller.destroy(); view.destroy(); } };
 }
