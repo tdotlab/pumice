@@ -57,7 +57,7 @@
           </div>
 
           <section class="editor-body" aria-label="Note content">
-            <div class="editor-banner" data-testid="editor-banner" role="status" hidden>
+            <div class="editor-banner" data-testid="editor-banner" role="status" tabindex="0" hidden>
               <p class="editor-banner-text" data-testid="editor-banner-text"></p>
               <div class="editor-banner-actions">
                 <button class="button button-quiet" type="button" data-testid="banner-reload-button">
@@ -100,7 +100,7 @@
         data-testid="statusbar"
         aria-live="polite"
       >
-        <span class="status-text" data-testid="status-text" data-state="ready">Ready</span>
+        <span class="status-text" data-testid="status-text" data-state="ready" tabindex="0" title="Ready">Ready</span>
         <span class="status-meta" data-testid="status-meta">Markdown</span>
       </footer>
     </div>

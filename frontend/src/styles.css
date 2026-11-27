@@ -402,6 +402,9 @@ button {
 
 .editor-banner {
   flex: none;
+  min-width: 0;
+  max-height: 40%;
+  overflow: auto;
   margin: 12px 24px 0;
   padding: 12px 14px;
   border: 1px solid rgba(138, 90, 0, 0.35);
@@ -411,6 +414,7 @@ button {
 
 .editor-banner-text {
   margin: 0;
+  overflow-wrap: anywhere;
   color: var(--ink-soft);
   font-size: 13px;
   line-height: 1.5;
@@ -510,6 +514,7 @@ button {
 }
 
 .status-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -517,6 +522,22 @@ button {
 
 .status-text[data-state="warning"] {
   color: var(--warning);
+}
+
+.statusbar:focus-within { height: auto; min-height: 30px; }
+.status-text:focus {
+  max-height: 30vh;
+  overflow: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  outline: 2px solid var(--focus);
+}
+
+.close-dialog {
+  max-width: min(40rem, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .status-text[data-state="error"] {

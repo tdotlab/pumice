@@ -982,3 +982,14 @@ test('open note title exposes its full encoded path on keyboard focus', async ()
   assert.equal(document.defaultView.getComputedStyle(title).whiteSpace, 'normal');
   assert.equal(document.defaultView.getComputedStyle(title).overflowWrap, 'anywhere');
 });
+
+
+test('vault name preserves distinguishing whitespace in title and status without altering state', async () => {
+  for (const [name, encoded] of [[' Vault ', '"\\u0020Vault\\u0020"'], ['Vault', 'Vault'], [' ', '"\\u0020"']]) {
+    const { controller, q } = await mount({ handlers: { openVault: () => ({ ok: true, vault: { name, files: [] } }) } });
+    await controller.openVault();
+    assert.equal(q('vault-title').textContent, encoded);
+    assert.equal(q('status-text').textContent, `Opened ${encoded} · 0 notes`);
+    assert.equal(controller.getState().vault, name);
+  }
+});

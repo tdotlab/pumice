@@ -71,6 +71,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
   function setStatus(message, state = 'ready') {
     const text = asNonEmptyString(message) ?? 'Ready';
     elements.statusText.textContent = text;
+    elements.statusText.title = text;
     elements.statusText.dataset.state = state;
   }
 
@@ -177,7 +178,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
       return;
     }
 
-    const name = asNonEmptyString(vault.name) ?? 'Untitled vault';
+    const name = typeof vault.name === 'string' && vault.name !== '' ? displayName(vault.name) : 'Untitled vault';
     const files = Array.isArray(vault.files) ? vault.files.filter(Boolean) : [];
 
     elements.vaultTitle.textContent = name;

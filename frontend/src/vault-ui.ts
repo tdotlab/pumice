@@ -14,7 +14,7 @@
  * `window.pumice` (injected here as `api`) and to the shell view.
  */
 
-import { displayPath } from './ui';
+import { displayName, displayPath } from './ui';
 
 const EMPTY_TITLE = 'Nothing open';
 const DIRTY_LABEL = 'Unsaved changes';
@@ -272,7 +272,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
     const count = Array.isArray(result.vault.files) ? result.vault.files.length : 0;
     const noun = count === 1 ? 'note' : 'notes';
-    setStatus(`Opened ${result.vault.name} · ${count} ${noun}`, 'ready');
+    setStatus(`Opened ${displayName(result.vault.name)} · ${count} ${noun}`, 'ready');
     return result;
   }
 
