@@ -115,3 +115,21 @@ test('ambiguous whitespace and literal escape symbols have distinct accessible l
   assert.equal(folders.find(folder => folder.dataset.path === 'A').textContent, 'A');
   assert.equal(rows.find(row => row.dataset.path === ' A / x.md').getAttribute('role'), 'button');
 });
+
+test('long folder and note labels reveal the full encoded text on keyboard focus', async () => {
+  const { document, view } = await mount();
+  const { readFile } = await import('node:fs/promises');
+  const style = document.createElement('style');
+  style.textContent = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  const folder = 'folder' + 'x'.repeat(120) + '  end';
+  const name = 'note' + 'x'.repeat(120) + '  end.md';
+  view.setVault({ name: 'V', files: [{ path: `${folder}/${name}`, name }] });
+  for (const element of [document.querySelector('.folder-toggle'), document.querySelector('.file-item')]) {
+    assert.equal(element.title, element.textContent);
+    element.focus();
+    assert.equal(document.activeElement, element);
+    assert.equal(document.defaultView.getComputedStyle(element).whiteSpace, 'normal');
+    assert.equal(document.defaultView.getComputedStyle(element).overflowWrap, 'anywhere');
+  }
+});

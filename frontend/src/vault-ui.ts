@@ -14,7 +14,7 @@
  * `window.pumice` (injected here as `api`) and to the shell view.
  */
 
-import { displayName } from './ui';
+import { displayPath } from './ui';
 
 const EMPTY_TITLE = 'Nothing open';
 const DIRTY_LABEL = 'Unsaved changes';
@@ -59,7 +59,7 @@ function restoreEol(text, eol) {
  */
 function notUtf8Message(notePath) {
   return (
-    `“${notePath}” is not UTF-8. Editing it here would rewrite its bytes, so ` +
+    `“${displayPath(notePath)}” is not UTF-8. Editing it here would rewrite its bytes, so ` +
     'Pumice leaves the file untouched. Convert it to UTF-8 in another editor to work on it.'
   );
 }
@@ -150,7 +150,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     updateButtons();
     if (updateStatus && state.note) {
       if (dirty) setStatus('Unsaved changes', 'warning');
-      else setStatus(`Editing ${state.note.path}`, 'ready');
+      else setStatus(`Editing ${displayPath(state.note.path)}`, 'ready');
     }
   }
 
@@ -170,6 +170,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.textarea.hidden = true;
     elements.editorEmpty.hidden = false;
     elements.documentTitle.textContent = EMPTY_TITLE;
+    elements.documentTitle.removeAttribute('title');
+    elements.documentTitle.removeAttribute('tabindex');
     setStatusMeta('Markdown');
     hideBanner();
     markActive(null);
@@ -193,7 +195,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.textarea.value = state.note.normalized;
     elements.textarea.hidden = false;
     elements.editorEmpty.hidden = true;
-    elements.documentTitle.textContent = note.path.split('/').map(displayName).join('/');
+    elements.documentTitle.textContent = displayPath(note.path);
+    elements.documentTitle.title = elements.documentTitle.textContent;
+    elements.documentTitle.tabIndex = 0;
     setStatusMeta(STATUS_META_UTF8);
     hideBanner();
     if (state.note.eol.style === 'mixed') {
@@ -286,7 +290,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
         refuseNotUtf8(notePath);
         return result;
       }
-      showBanner(`Could not open ${notePath}: ${errorMessage(result, 'unknown error')}`, {});
+      showBanner(`Could not open ${displayPath(notePath)}: ${errorMessage(result, 'unknown error')}`, {});
       setStatus('Could not open note', 'error');
       return result;
     }
@@ -296,7 +300,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return { ok: false, error: { code: 'NOTE_IDENTITY_MISMATCH' } };
     }
     applyNote(result.note);
-    if (!quiet) setStatus(`Editing ${notePath}`, 'ready');
+    if (!quiet) setStatus(`Editing ${displayPath(notePath)}`, 'ready');
     return result;
   }
 
@@ -306,7 +310,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
    */
   function refuseNotUtf8(notePath) {
     showBanner(notUtf8Message(notePath), {});
-    setStatus(`Not opened — “${notePath}” is not UTF-8`, 'warning');
+    setStatus(`Not opened — “${displayPath(notePath)}” is not UTF-8`, 'warning');
     if (!state.note) setStatusMeta(STATUS_META_NOT_UTF8);
   }
 
@@ -377,7 +381,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       const stillDirty = normalizeEol(elements.textarea.value) !== state.note.normalized;
       setDirty(stillDirty, { updateStatus: false });
       setStatus(
-        stillDirty ? `Saved ${notePath} — newer edits not yet saved` : `Saved ${notePath}`,
+        stillDirty ? `Saved ${displayPath(notePath)} — newer edits not yet saved` : `Saved ${displayPath(notePath)}`,
         stillDirty ? 'warning' : 'ready',
       );
       updateButtons();
@@ -390,7 +394,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       state.externalChange = true;
       const why = error.reason === 'deleted' ? 'was deleted on disk' : 'changed on disk';
       showBanner(
-        `“${notePath}” ${why} since you opened it. Nothing was overwritten. ` +
+        `“${displayPath(notePath)}” ${why} since you opened it. Nothing was overwritten. ` +
           'Reload the note from disk, or overwrite it with the version in this editor.',
         { reload: true, overwrite: true },
       );
@@ -398,14 +402,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     } else if (error.code === 'INVALID_ENCODING') {
       // The note stopped being UTF-8 (or was never editable) after it was read.
       showBanner(
-        `“${notePath}” is not UTF-8 on disk. Pumice will not rewrite its bytes, ` +
+        `“${displayPath(notePath)}” is not UTF-8 on disk. Pumice will not rewrite its bytes, ` +
           'so the save was refused. Your edits are still in the editor.',
         {},
       );
       setStatus('Save refused — note is not UTF-8', 'warning');
     } else {
       showBanner(
-        `Could not save ${notePath}: ${errorMessage(result, 'unknown error')}. ` +
+        `Could not save ${displayPath(notePath)}: ${errorMessage(result, 'unknown error')}. ` +
           'Your edits are still in the editor.',
         {},
       );
@@ -419,7 +423,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (!state.note || destroyed) return { ok: false, ignored: true };
     if (state.saving || openingVault || confirming) return { ok: false, ignored: true };
     const confirmed = await confirmAction(
-      `Overwrite “${state.note.path}” on disk with the text in this editor?`,
+      `Overwrite “${displayPath(state.note.path)}” on disk with the text in this editor?`,
       { title: 'Overwrite note on disk?', acceptLabel: 'Overwrite' },
     );
     if (!confirmed) return { ok: false, canceled: true };
@@ -442,7 +446,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (destroyed || sequence !== readSequence || state.saving || openingVault || state.note !== initialNote) return { ok: false, ignored: true };
     if (elements.textarea.value !== initialText) {
       state.externalChange = true;
-      showBanner(`“${notePath}” changed on disk while you were editing. Reload or overwrite explicitly.`, { reload: true, overwrite: true });
+      showBanner(`“${displayPath(notePath)}” changed on disk while you were editing. Reload or overwrite explicitly.`, { reload: true, overwrite: true });
       setStatus('Note changed on disk — unsaved edits kept', 'warning');
       return { ok: false, canceled: true };
     }
@@ -450,13 +454,13 @@ export function createVaultController({ document, api, view, confirm = () => fal
       if (result?.error?.code === 'ENOENT') {
         state.externalChange = true;
         showBanner(
-          `“${notePath}” was deleted on disk. Your copy is still in the editor; ` +
+          `“${displayPath(notePath)}” was deleted on disk. Your copy is still in the editor; ` +
             'use Overwrite to recreate it, or keep a copy elsewhere.',
           { reload: false, overwrite: true },
         );
         setStatus('Note deleted on disk — edits kept', 'warning');
       } else {
-        showBanner(`Could not reload ${notePath}: ${errorMessage(result, 'unknown error')}.`, {});
+        showBanner(`Could not reload ${displayPath(notePath)}: ${errorMessage(result, 'unknown error')}.`, {});
         setStatus('Reload failed', 'error');
       }
       return result;
@@ -468,7 +472,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return { ok: false, error: { code: 'NOTE_IDENTITY_MISMATCH' } };
     }
     applyNote(result.note);
-    setStatus(quiet ? 'Reloaded after external change' : `Reloaded ${notePath}`, quiet ? 'warning' : 'ready');
+    setStatus(quiet ? 'Reloaded after external change' : `Reloaded ${displayPath(notePath)}`, quiet ? 'warning' : 'ready');
     return result;
   }
 
@@ -486,7 +490,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       if (result?.error?.code === 'INVALID_ENCODING' && !state.externalChange) {
         state.externalChange = true;
         showBanner(
-          `“${notePath}” is not UTF-8 on disk any more (it changed outside Pumice). ` +
+          `“${displayPath(notePath)}” is not UTF-8 on disk any more (it changed outside Pumice). ` +
             'Pumice will not rewrite its bytes, so the save is refused. Your edits are still in the editor.',
           {},
         );
@@ -499,7 +503,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       if (!state.externalChange) {
         state.externalChange = true;
         showBanner(
-          `“${notePath}” was deleted on disk. Your copy is still in the editor.`,
+          `“${displayPath(notePath)}” was deleted on disk. Your copy is still in the editor.`,
           { reload: false, overwrite: true },
         );
         setStatus('Note deleted on disk', 'warning');
@@ -512,7 +516,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (state.dirty) {
       state.externalChange = true;
       showBanner(
-        `“${notePath}” changed on disk while you were editing. A checked save ` +
+        `“${displayPath(notePath)}” changed on disk while you were editing. A checked save ` +
           'should detect this change; reload to take the disk version, or overwrite explicitly.',
         { reload: true, overwrite: true },
       );

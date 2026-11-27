@@ -932,3 +932,53 @@ test('failed target read after confirmed discard keeps the original draft', asyn
   assert.equal(q('note-editor').value, 'draft');
   assert.equal(controller.getState().dirty, true);
 });
+
+test('whitespace paths are encoded in status, conflict and overwrite while bridge paths remain exact', async () => {
+  const path = ' folder /a  b.md';
+  const encoded = '"\\u0020folder\\u0020"/"a\\u0020\\u0020b.md"';
+  let conflict = false;
+  let confirmation = '';
+  const { controller, q, api, window } = await mount({
+    confirm: message => { confirmation = message; return false; },
+    handlers: {
+      openVault: () => ({ ok: true, vault: { name: 'V', files: [{ path, name: 'a  b.md' }] } }),
+      readNote: () => ({ ok: true, note: { ...NOTE.note, path } }),
+      writeNote: () => conflict ? { ok: false, error: { code: 'CONFLICT' } } : { ok: true, note: { version: 'v2' } },
+    },
+  });
+  await controller.openVault();
+  await controller.openNote(path);
+  assert.equal(q('status-text').textContent, `Editing ${encoded}`);
+  assert.equal(q('document-title').textContent, encoded);
+  q('note-editor').value = 'changed';
+  q('note-editor').dispatchEvent(new window.Event('input', { bubbles: true }));
+  await controller.save();
+  assert.equal(q('status-text').textContent, `Saved ${encoded}`);
+  await controller.reload();
+  assert.equal(q('status-text').textContent, `Reloaded ${encoded}`);
+  conflict = true;
+  q('note-editor').value = 'draft';
+  q('note-editor').dispatchEvent(new window.Event('input', { bubbles: true }));
+  await controller.save();
+  assert.ok(q('editor-banner-text').textContent.includes(encoded));
+  await controller.overwrite();
+  assert.ok(confirmation.includes(encoded));
+  assert.ok(api.calls.filter(call => ['readNote', 'writeNote'].includes(call[0])).every(call => call[1] === path));
+});
+
+test('open note title exposes its full encoded path on keyboard focus', async () => {
+  const path = `${'a'.repeat(150)}  end.md`;
+  const { controller, q, document } = await mount({ handlers: { readNote: () => ({ ok: true, note: { ...NOTE.note, path } }) } });
+  await controller.openNote(path);
+  const title = q('document-title');
+  assert.equal(title.title, title.textContent);
+  assert.equal(title.tabIndex, 0);
+  title.focus();
+  assert.equal(document.activeElement, title);
+  const { readFile } = await import('node:fs/promises');
+  const style = document.createElement('style');
+  style.textContent = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  assert.equal(document.defaultView.getComputedStyle(title).whiteSpace, 'normal');
+  assert.equal(document.defaultView.getComputedStyle(title).overflowWrap, 'anywhere');
+});

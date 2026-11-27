@@ -31,6 +31,10 @@ export function displayName(name: string) {
   })}"`;
 }
 
+export function displayPath(path: string) {
+  return path.split('/').map(displayName).join('/');
+}
+
 function fileNameFor(file) {
   const name = typeof file?.name === 'string' && file.name !== '' ? file.name : null;
   if (name) return name;
@@ -111,6 +115,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
           toggle.className = 'folder-toggle';
           toggle.dataset.path = folderPath;
           toggle.textContent = displayName(part);
+          toggle.title = toggle.textContent;
           toggle.setAttribute('aria-expanded', 'true');
           children = document.createElement('ul');
           children.className = 'folder-children';
@@ -133,6 +138,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
       const name = document.createElement('span');
       name.className = 'file-name';
       name.textContent = displayName(fileNameFor(file));
+      item.title = name.textContent;
       item.append(name);
 
       // A note Pumice refused to decode is listed honestly: visible, but
@@ -141,7 +147,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
         item.classList.add('is-uneditable');
         item.dataset.utf8 = 'false';
         item.setAttribute('aria-disabled', 'true');
-        item.title = 'This note is not UTF-8; Pumice will not rewrite its bytes.';
+        item.title += ' — This note is not UTF-8; Pumice will not rewrite its bytes.';
 
         const tag = document.createElement('span');
         tag.className = 'file-tag';

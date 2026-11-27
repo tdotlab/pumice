@@ -532,3 +532,25 @@ button {
     font-size: 23px;
   }
 }
+
+/* Reveal clipped labels to keyboard users, without changing the path identity. */
+.folder-toggle:focus,
+.file-item:focus,
+.document-title:focus {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+.folder-toggle:focus,
+.file-item:focus { overflow: visible; }
+.file-item.is-uneditable:focus .file-name {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.editor-toolbar:focus-within { height: auto; min-height: 48px; }
+.document-title:focus {
+  max-height: 30vh;
+  overflow: auto;
+  outline: 2px solid var(--focus);
+}
