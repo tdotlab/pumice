@@ -20,6 +20,17 @@ function asNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+// Quote exceptional labels and escape whitespace so visually identical paths
+// stay distinguishable. Quoting literal quotes/backslashes keeps this encoding
+// unambiguous; the original path remains untouched for all actions.
+export function displayName(name: string) {
+  if (!/^\s|\s$|\s\s|[^\S ]|["\\]/u.test(name)) return name;
+  return `"${name.replace(/["\\]|\s/gu, character => {
+    if (character === '"' || character === '\\') return `\\${character}`;
+    return `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`;
+  })}"`;
+}
+
 function fileNameFor(file) {
   const name = typeof file?.name === 'string' && file.name !== '' ? file.name : null;
   if (name) return name;
@@ -99,7 +110,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
           toggle.type = 'button';
           toggle.className = 'folder-toggle';
           toggle.dataset.path = folderPath;
-          toggle.textContent = part;
+          toggle.textContent = displayName(part);
           toggle.setAttribute('aria-expanded', 'true');
           children = document.createElement('ul');
           children.className = 'folder-children';
@@ -121,7 +132,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
 
       const name = document.createElement('span');
       name.className = 'file-name';
-      name.textContent = fileNameFor(file);
+      name.textContent = displayName(fileNameFor(file));
       item.append(name);
 
       // A note Pumice refused to decode is listed honestly: visible, but

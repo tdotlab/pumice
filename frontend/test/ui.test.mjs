@@ -80,7 +80,7 @@ test('file names are rendered as text, never as markup', async () => {
 
   const item = document.querySelector('[data-testid="file-items"] li');
   assert.equal(item.querySelector('img'), null);
-  assert.equal(item.textContent.trim(), hostile);
+  assert.equal(JSON.parse(item.textContent), hostile);
 });
 
 test('menu actions route through the same vault-opening seam', async () => {
@@ -95,4 +95,23 @@ test('destroy detaches the Open vault listener', async () => {
   view.destroy();
   document.querySelector('[data-testid="open-vault-button"]').click();
   assert.deepEqual(calls, []);
+});
+
+test('ambiguous whitespace and literal escape symbols have distinct accessible labels and exact paths', async () => {
+  const { document, view } = await mount();
+  const paths = ['a.md', ' a.md', 'a .md', 'a  b.md', 'a b.md', 'a\\u0020b.md', '"a\\u0020b.md"', ' A / x.md', 'A/x.md'];
+  view.setVault({ name: 'Vault', files: paths.map(path => ({ path, name: path.split('/').at(-1) })) });
+  const rows = [...document.querySelectorAll('li.file-item')];
+  const labels = Object.fromEntries(rows.map(row => [row.dataset.path, row.querySelector('.file-name').textContent]));
+  assert.equal(labels['a.md'], 'a.md');
+  assert.equal(labels[' a.md'], '"\\u0020a.md"');
+  assert.equal(labels['a .md'], 'a .md');
+  assert.equal(labels['a  b.md'], '"a\\u0020\\u0020b.md"');
+  assert.equal(labels['a b.md'], 'a b.md');
+  assert.equal(labels['a\\u0020b.md'], '"a\\\\u0020b.md"');
+  assert.notEqual(labels['a\\u0020b.md'], labels['"a\\u0020b.md"']);
+  const folders = [...document.querySelectorAll('.folder-toggle')];
+  assert.equal(folders.find(folder => folder.dataset.path === ' A ').textContent, '"\\u0020A\\u0020"');
+  assert.equal(folders.find(folder => folder.dataset.path === 'A').textContent, 'A');
+  assert.equal(rows.find(row => row.dataset.path === ' A / x.md').getAttribute('role'), 'button');
 });

@@ -14,6 +14,8 @@
  * `window.pumice` (injected here as `api`) and to the shell view.
  */
 
+import { displayName } from './ui';
+
 const EMPTY_TITLE = 'Nothing open';
 const DIRTY_LABEL = 'Unsaved changes';
 const STATUS_META_UTF8 = 'Markdown · UTF-8';
@@ -191,7 +193,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.textarea.value = state.note.normalized;
     elements.textarea.hidden = false;
     elements.editorEmpty.hidden = true;
-    elements.documentTitle.textContent = note.path;
+    elements.documentTitle.textContent = note.path.split('/').map(displayName).join('/');
     setStatusMeta(STATUS_META_UTF8);
     hideBanner();
     if (state.note.eol.style === 'mixed') {

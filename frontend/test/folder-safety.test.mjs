@@ -41,7 +41,7 @@ test('folder rows route exact duplicate, whitespace and Unicode paths; dirty can
     assert.equal(t.controller.getState().note, path);
   }
   assert.deepEqual(t.calls.map(call => call[1]), t.paths);
-  assert.equal(t.folder(' A ').textContent, ' A ');
+  assert.equal(t.folder(' A ').textContent, '"\\u0020A\\u0020"');
   t.edit('draft');
   t.folder('B').click();
   assert.equal(t.folder('B').nextElementSibling.hidden, true);

@@ -54,3 +54,20 @@ test('folder controls preserve paths, expansion and dirty-note guard', async () 
   assert.equal(controller.getState().note, 'A/深 い/same.md');
   assert.equal(controller.getState().dirty, true);
 });
+
+test('the open note title distinguishes whitespace in each path component', async () => {
+  const dom = await loadShellDom();
+  const { document } = dom.window;
+  const path = ' A / x.md';
+  const api = {
+    openVault: async () => ({ ok: true, vault: { name: 'Vault', files: [{path, name: ' x.md'}] } }),
+    readNote: async () => ({ ok: true, note: {path, content: 'text', version: 'v'} }),
+    writeNote: async () => ({ ok: true }),
+  };
+  const controller = createVaultController({document, view: createShellView({document}), api});
+  await controller.openVault();
+  document.querySelector('li.file-item').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.querySelector('[data-testid="document-title"]').textContent, '"\\u0020A\\u0020"/"\\u0020x.md"');
+  assert.equal(controller.getState().note, path);
+});
