@@ -22,7 +22,7 @@ function asNonEmptyString(value) {
 
 function fileNameFor(file) {
   const name = asNonEmptyString(file?.name);
-  if (name) return name;
+  if (name) return file.name;
   const filePath = asNonEmptyString(file?.path);
   if (filePath) {
     const parts = filePath.split(/[\\/]/);
@@ -82,10 +82,40 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
 
     elements.fileListEmpty.hidden = true;
     const fragment = document.createDocumentFragment();
+    const folders = new Map();
     for (const file of files) {
+      const path = typeof file?.path === 'string' ? file.path : '';
+      const parts = path.split('/');
+      parts.pop();
+      let parent = fragment;
+      let folderPath = '';
+      for (const part of parts) {
+        folderPath = folderPath ? `${folderPath}/${part}` : part;
+        let children = folders.get(folderPath);
+        if (!children) {
+          const folder = document.createElement('li');
+          folder.className = 'folder-item';
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'folder-toggle';
+          toggle.dataset.path = folderPath;
+          toggle.textContent = part;
+          toggle.setAttribute('aria-expanded', 'true');
+          children = document.createElement('ul');
+          children.className = 'folder-children';
+          toggle.addEventListener('click', () => {
+            children.hidden = !children.hidden;
+            toggle.setAttribute('aria-expanded', String(!children.hidden));
+          });
+          folder.append(toggle, children);
+          parent.append(folder);
+          folders.set(folderPath, children);
+        }
+        parent = children;
+      }
       const item = document.createElement('li');
       item.className = 'file-item';
-      item.dataset.path = asNonEmptyString(file?.path) ?? '';
+      item.dataset.path = path;
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
 
@@ -110,7 +140,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
         item.dataset.utf8 = file?.utf8 === true ? 'true' : 'unknown';
       }
 
-      fragment.append(item);
+      parent.append(item);
     }
     elements.fileItems.append(fragment);
   }
@@ -152,7 +182,7 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
   function getState() {
     return {
       vault: elements.vaultTitle.textContent,
-      fileCount: elements.fileItems.children.length,
+      fileCount: elements.fileItems.querySelectorAll('li.file-item').length,
       status: elements.statusText.textContent,
       statusState: elements.statusText.dataset.state,
     };

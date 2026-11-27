@@ -32,7 +32,7 @@ test('a vault view names the vault and lists its Markdown files', async () => {
   const list = document.querySelector('[data-testid="file-list"]');
   assert.equal(list.hidden, false);
 
-  const items = [...document.querySelectorAll('[data-testid="file-items"] li')];
+  const items = [...document.querySelectorAll('[data-testid="file-items"] li.file-item')];
   assert.equal(items.length, 2);
   assert.equal(items[0].dataset.path, 'daily/2026-11-26.md');
   assert.equal(items[0].textContent.trim(), '2026-11-26.md');

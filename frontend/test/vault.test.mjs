@@ -79,7 +79,7 @@ async function openVaultAndNote(options = {}) {
     handlers: { openVault: () => VAULT, ...(options.handlers ?? {}) },
   });
   await mounted.controller.openVault();
-  mounted.q('file-items').querySelector('li').click();
+  mounted.q('file-items').querySelector('li.file-item').click();
   await new Promise((resolve) => setImmediate(resolve));
   return mounted;
 }
@@ -142,7 +142,7 @@ test('a note that cannot be read is reported and leaves the editor empty', async
     },
   });
   await controller.openVault();
-  q('file-items').querySelector('li').click();
+  q('file-items').querySelector('li.file-item').click();
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(q('note-editor').hidden, true);
@@ -361,7 +361,7 @@ test('switching notes while dirty requires confirmation and never loses the draf
   declinedText.dispatchEvent(new (declined.q('note-editor').ownerDocument.defaultView.Event)('input', { bubbles: true }));
   const before = declined.api.calls.length;
 
-  declined.q('file-items').querySelectorAll('li')[1].click();
+  declined.q('file-items').querySelectorAll('li.file-item')[1].click();
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(declined.api.calls.length, before);
@@ -373,7 +373,7 @@ test('switching notes while dirty requires confirmation and never loses the draf
   const acceptedText = accepted.q('note-editor');
   acceptedText.value = '# Draft\n';
   acceptedText.dispatchEvent(new (accepted.q('note-editor').ownerDocument.defaultView.Event)('input', { bubbles: true }));
-  accepted.q('file-items').querySelectorAll('li')[1].click();
+  accepted.q('file-items').querySelectorAll('li.file-item')[1].click();
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(accepted.controller.getState().note, 'welcome.md');
@@ -443,7 +443,7 @@ test('destroy detaches the file list and editor listeners', async () => {
   const before = api.calls.length;
   controller.destroy();
 
-  q('file-items').querySelectorAll('li')[1].click();
+  q('file-items').querySelectorAll('li.file-item')[1].click();
   q('note-editor').dispatchEvent(new (q('note-editor').ownerDocument.defaultView.Event)('input', { bubbles: true }));
   await new Promise((resolve) => setImmediate(resolve));
 
