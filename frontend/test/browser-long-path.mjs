@@ -45,3 +45,35 @@ export async function runLongPathRegression() {
   check(contained(paragraph, dialog) && paragraph.scrollWidth <= paragraph.clientWidth + 1 && dialog.getBoundingClientRect().right <= innerWidth + 1, 'confirmation path fits dialog and viewport');
   return { errors, pathLength: path.length, encodedLength: encoded.length, status: statusGeometry, banner: { width: text.clientWidth, scrollWidth: text.scrollWidth }, dialog: { width: dialog.clientWidth, scrollWidth: paragraph.scrollWidth, textWidth: paragraph.clientWidth }, finish: async () => { dialog.querySelector('[data-action="cancel"]').click(); await pending; controller.destroy(); view.destroy(); } };
 }
+
+// Run at 800×500. The view is populated entirely in memory.
+export function runLongVaultRegression() {
+  const view = createShellView({ document });
+  const name = ' '.repeat(100);
+  view.setVault({ name, files: [{ path: 'note.md', name: 'note.md' }] });
+  const q = id => document.querySelector(`[data-testid="${id}"]`);
+  const sidebar = q('sidebar'), title = q('vault-title');
+  const button = q('open-vault-button'), list = q('file-list');
+  const within = el => {
+    const a = el.getBoundingClientRect(), b = sidebar.getBoundingClientRect();
+    return a.top >= b.top - 1 && a.bottom <= b.bottom + 1 && a.height > 0;
+  };
+  const errors = [];
+  const check = (ok, message) => { if (!ok) errors.push(message); };
+  check(title.textContent === displayPath(name), 'encoded vault name remains intact');
+  check(sidebar.scrollHeight <= sidebar.clientHeight + 1, 'sidebar content fits its height');
+  check(within(button), 'open vault button remains visible');
+  check(within(list) && list.clientHeight >= 30, 'file list remains visible');
+  const file = list.querySelector('.file-item');
+  check(file && within(file) && file.tabIndex === 0, 'file remains visible and keyboard reachable');
+  for (const control of [button, file]) {
+    if (!control) continue;
+    const rect = control.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    check(control.contains(hit), 'sidebar control is reachable by pointer');
+  }
+  check(title.tabIndex === 0, 'vault title is keyboard focusable');
+  check(title.scrollHeight > title.clientHeight && getComputedStyle(title).overflowY === 'auto', 'full vault title is scrollable');
+  const geometry = { sidebar: [sidebar.clientHeight, sidebar.scrollHeight], title: [title.clientHeight, title.scrollHeight], button: button.getBoundingClientRect().toJSON(), list: list.getBoundingClientRect().toJSON() };
+  return { errors, geometry, encodedLength: title.textContent.length, finish: () => view.destroy() };
+}
