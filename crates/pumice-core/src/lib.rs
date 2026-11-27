@@ -392,7 +392,11 @@ impl Vault {
         };
         for entry in read {
             let entry = entry.map_err(|e| ioe(e, None))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|_| {
+                let mut e = error("INVALID_PATH", None);
+                e.message = "Vault contains a filename that cannot be represented as UTF-8; listing refused to prevent opening the wrong file".into();
+                e
+            })?;
             if !options.include_hidden && name.starts_with('.') {
                 continue;
             }

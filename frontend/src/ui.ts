@@ -21,9 +21,9 @@ function asNonEmptyString(value) {
 }
 
 function fileNameFor(file) {
-  const name = asNonEmptyString(file?.name);
-  if (name) return file.name;
-  const filePath = asNonEmptyString(file?.path);
+  const name = typeof file?.name === 'string' && file.name !== '' ? file.name : null;
+  if (name) return name;
+  const filePath = typeof file?.path === 'string' && file.path !== '' ? file.path : null;
   if (filePath) {
     const parts = filePath.split(/[\\/]/);
     return parts[parts.length - 1] || filePath;

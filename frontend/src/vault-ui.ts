@@ -5,10 +5,9 @@
  *  - ask the main process to open a vault, then render its Markdown files
  *  - load a note into the textarea and mark it dirty while the text differs
  *  - save through the vault API with the version the note was read at
- *  - put the note's own line endings back on save: the textarea can only hold
- *    LF, so CRLF / lone-CR / mixed notes would otherwise be rewritten as LF
- *  - never clobber a note another program changed: a save conflict keeps the
- *    draft in the editor and offers an explicit reload or overwrite
+ *  - preserve uniform line endings and refuse edited mixed-ending saves
+ *  - detect earlier external changes; a conflict keeps the draft and offers
+ *    reload or overwrite (the check is not an atomic compare-and-swap)
  *  - notice external edits when the window regains focus
  *
  * All filesystem work stays in the main process. This module only talks to
@@ -30,45 +29,25 @@ function normalizeEol(text) {
 }
 
 /**
- * Note the endings a note actually used, so a save can put them back. A file
- * with one kind of break keeps that kind; a mixed file remembers each break
- * in order plus its most common ending for lines typed afterwards.
+ * Classify line breaks. Mixed endings cannot be reconstructed safely after
+ * edits because a textarea does not preserve individual break identity.
  */
 function analyzeEol(text) {
   const breaks = text.match(/\r\n|\r|\n/g) ?? [];
   const kinds = new Set(
     breaks.map((breakText) => (breakText === '\r\n' ? 'crlf' : breakText === '\r' ? 'cr' : 'lf')),
   );
-  const counts = new Map();
-  for (const breakText of breaks) counts.set(breakText, (counts.get(breakText) ?? 0) + 1);
-  // Lines typed after the note was read get its most common ending; on a tie
-  // the more conventional ending wins (CRLF, then LF, then CR).
-  let commonCount = 0;
-  for (const count of counts.values()) if (count > commonCount) commonCount = count;
-  const common =
-    ['\r\n', '\n', '\r'].find((breakText) => counts.get(breakText) === commonCount) ?? '\n';
-  return {
-    style: kinds.size === 0 ? 'none' : kinds.size === 1 ? [...kinds][0] : 'mixed',
-    breaks,
-    common,
-  };
+  return { style: kinds.size === 0 ? 'none' : kinds.size === 1 ? [...kinds][0] : 'mixed' };
 }
 
 /**
- * Reapply a note's own line endings to LF text from the editor: a uniform
- * style converts every break, a mixed note keeps each original line's ending
- * and gives later lines the note's most common ending.
+ * Reapply uniform line endings. Mixed endings must never reach this function.
  */
 function restoreEol(text, eol) {
   if (!eol || eol.style === 'none' || eol.style === 'lf') return text;
   if (eol.style === 'crlf') return text.replace(/\n/g, '\r\n');
   if (eol.style === 'cr') return text.replace(/\n/g, '\r');
-  const parts = text.split('\n');
-  let restored = parts[0];
-  for (let index = 0; index < parts.length - 1; index += 1) {
-    restored += (eol.breaks[index] ?? eol.common) + parts[index + 1];
-  }
-  return restored;
+  throw new Error('Cannot restore mixed line endings safely');
 }
 
 /**
@@ -215,6 +194,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.documentTitle.textContent = note.path;
     setStatusMeta(STATUS_META_UTF8);
     hideBanner();
+    if (state.note.eol.style === 'mixed') {
+      showBanner('This note has mixed line endings. Pumice cannot save edits without risking changes to untouched endings. Use another editor or copy any draft elsewhere.', {});
+    }
     markActive(note.path);
     setDirty(false, { updateStatus: false });
     updateButtons();
@@ -293,7 +275,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const originalNote = state.note;
     const originalText = elements.textarea.value;
     const result = await callApi(api.readNote, notePath);
-    if (sequence !== readSequence || state.note !== originalNote || elements.textarea.value !== originalText || openingVault) {
+    if (destroyed || state.saving || sequence !== readSequence || state.note !== originalNote || elements.textarea.value !== originalText || openingVault) {
       setStatus('Note switch cancelled — edits kept.', 'warning');
       return { ok: false, canceled: true };
     }
@@ -305,6 +287,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
       showBanner(`Could not open ${notePath}: ${errorMessage(result, 'unknown error')}`, {});
       setStatus('Could not open note', 'error');
       return result;
+    }
+    if (!result.note || result.note.path !== notePath) {
+      showBanner('The note response did not match the requested path. The editor was not changed.', {});
+      setStatus('Note identity mismatch — edits kept', 'error');
+      return { ok: false, error: { code: 'NOTE_IDENTITY_MISMATCH' } };
     }
     applyNote(result.note);
     if (!quiet) setStatus(`Editing ${notePath}`, 'ready');
@@ -343,8 +330,16 @@ export function createVaultController({ document, api, view, confirm = () => fal
   async function save({ force = false } = {}) {
     if (destroyed || !state.note || state.saving || openingVault || confirming) return { ok: false, ignored: true };
 
-    const { path: notePath, version } = state.note;
+    // Any pending navigation/reload must not apply while this save is in flight.
+    readSequence += 1;
+    const savedNote = state.note;
+    const { path: notePath, version } = savedNote;
     const editorText = normalizeEol(elements.textarea.value);
+    if (savedNote.eol.style === 'mixed' && editorText !== savedNote.normalized) {
+      showBanner('This note has mixed line endings. Saving edits could change untouched endings, so Pumice refused the save. Your draft remains here; copy it elsewhere and use an editor that preserves mixed line endings.', {});
+      setStatus('Save refused — mixed line endings', 'warning');
+      return { ok: false, error: { code: 'MIXED_LINE_ENDINGS' } };
+    }
     // The textarea can only change line endings; put the note's own endings
     // back, and never rewrite a note whose text the user did not change.
     const content =
@@ -360,12 +355,16 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const result = await callApi(api.writeNote, notePath, content, expectedVersion);
     state.saving = false;
 
+    if (state.note !== savedNote || destroyed) {
+      onDirtyChange(state.dirty || state.saving);
+      return { ok: false, error: { code: 'STALE_SAVE', message: 'Save completed after the editor changed; verify the file on disk.' } };
+    }
     if (result?.ok) {
       const saved = result.note ?? {};
       state.note = {
         ...state.note,
         ...saved,
-        path: saved.path ?? notePath,
+        path: notePath,
         content,
         normalized: normalizeEol(content),
         eol: analyzeEol(content),
@@ -433,11 +432,12 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return { ok: false, canceled: true };
     }
 
+    const sequence = ++readSequence;
     const notePath = state.note.path;
     const initialNote = state.note;
     const initialText = elements.textarea.value;
     const result = await callApi(api.readNote, notePath);
-    if (state.note !== initialNote) return { ok: false, ignored: true };
+    if (destroyed || sequence !== readSequence || state.saving || openingVault || state.note !== initialNote) return { ok: false, ignored: true };
     if (elements.textarea.value !== initialText) {
       state.externalChange = true;
       showBanner(`“${notePath}” changed on disk while you were editing. Reload or overwrite explicitly.`, { reload: true, overwrite: true });
@@ -460,6 +460,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return result;
     }
 
+    if (!result.note || result.note.path !== notePath) {
+      showBanner('The reload response did not match the requested path. The editor was not changed.', {});
+      setStatus('Note identity mismatch — edits kept', 'error');
+      return { ok: false, error: { code: 'NOTE_IDENTITY_MISMATCH' } };
+    }
     applyNote(result.note);
     setStatus(quiet ? 'Reloaded after external change' : `Reloaded ${notePath}`, quiet ? 'warning' : 'ready');
     return result;
@@ -467,10 +472,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
   async function checkForExternalChange() {
     if (destroyed || !state.note || state.saving || openingVault) return;
+    const sequence = readSequence;
     const initialNote = state.note;
     const notePath = initialNote.path;
     const result = await callApi(api.statNote, notePath);
-    if (state.note !== initialNote || state.saving) return;
+    if (destroyed || sequence !== readSequence || openingVault || state.note !== initialNote || state.saving) return;
     if (!result?.ok) {
       // stat() reads the bytes to hash them, so a note that stopped being
       // UTF-8 raises INVALID_ENCODING instead of reporting a version. That is
@@ -504,8 +510,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (state.dirty) {
       state.externalChange = true;
       showBanner(
-        `“${notePath}” changed on disk while you were editing. Saving will not ` +
-          'overwrite it; reload to take the disk version, or overwrite explicitly.',
+        `“${notePath}” changed on disk while you were editing. A checked save ` +
+          'should detect this change; reload to take the disk version, or overwrite explicitly.',
         { reload: true, overwrite: true },
       );
       setStatus('Note changed on disk — unsaved edits kept', 'warning');

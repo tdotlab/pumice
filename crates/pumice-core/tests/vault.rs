@@ -1,6 +1,33 @@
 use pumice_core::{Vault, WriteOptions};
 
 #[test]
+fn whitespace_paths_are_distinct_for_listing_and_checked_save() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(" folder ")).unwrap();
+    std::fs::write(dir.path().join(" folder / a.md"), "original").unwrap();
+    std::fs::write(dir.path().join(" folder /a.md"), "neighbor").unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let entries = vault.list(Default::default()).unwrap();
+    assert!(entries.iter().any(|e| e.relative_path == " folder / a.md"));
+    let note = vault.read(" folder / a.md").unwrap();
+    vault.write(&note.relative_path, "edited", WriteOptions { expected_version: Some(note.version), ..Default::default() }).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join(" folder / a.md")).unwrap(), "edited");
+    assert_eq!(std::fs::read_to_string(dir.path().join(" folder /a.md")).unwrap(), "neighbor");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_filename_refuses_listing_without_lossy_alias() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(std::ffi::OsString::from_vec(b"\xff.md".to_vec())), "invalid").unwrap();
+    std::fs::write(dir.path().join("\u{fffd}.md"), "valid").unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    assert_eq!(vault.list(Default::default()).unwrap_err().code, "INVALID_PATH");
+    assert_eq!(vault.read("\u{fffd}.md").unwrap().content, "valid");
+}
+
+#[test]
 fn native_nested_path_is_returned_with_forward_slashes() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("a")).unwrap();

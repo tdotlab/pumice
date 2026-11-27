@@ -37,7 +37,10 @@ does not establish that the app runs directly on the host.
 The first workflow opens a vault, lists Markdown notes, edits plain text and
 saves. Checked saves detect earlier disk changes and offer reload or an
 explicit overwrite. Non-UTF-8 notes are refused rather than silently converted;
-line endings are preserved by the editor. No Markdown preview, highlighting,
+uniform line endings are preserved by the editor. Edited notes with mixed line
+endings cannot be saved: the draft remains in the editor for copying elsewhere.
+A vault listing containing a filename that cannot be represented as UTF-8 is
+refused rather than mapped to a different filename. No Markdown preview, highlighting,
 search, creation, rename, deletion, live watcher, autosave or crash recovery
 is implemented.
 

@@ -626,9 +626,9 @@ test('saving an untouched CRLF note writes the original bytes back unchanged', a
   assert.deepEqual(api.calls.at(-1), ['writeNote', 'notes/daily.md', '# crlf\r\nline\r\n', 'v1']);
 });
 
-test('a lone-CR note keeps its CR and LF line endings when edited', async () => {
+test('a uniform lone-CR note keeps its line endings when edited', async () => {
   const { q, controller, api, document } = await openVaultAndNote({
-    handlers: { readNote: () => noteWith('# lone\rcarriage\n') },
+    handlers: { readNote: () => noteWith('# lone\rcarriage\r') },
   });
   const textarea = q('note-editor');
   assert.equal(textarea.value, '# lone\ncarriage\n');
@@ -640,12 +640,12 @@ test('a lone-CR note keeps its CR and LF line endings when edited', async () => 
   assert.deepEqual(api.calls.at(-1), [
     'writeNote',
     'notes/daily.md',
-    '# lone\rcarriage\nmore\n',
+    '# lone\rcarriage\rmore\r',
     'v1',
   ]);
 });
 
-test("a mixed-ending note keeps each line's original ending and uses the common one for new lines", async () => {
+test('a mixed-ending note refuses an appended line', async () => {
   const { q, controller, api, document } = await openVaultAndNote({
     handlers: { readNote: () => noteWith('a\r\nb\nc\r') },
   });
@@ -656,9 +656,9 @@ test("a mixed-ending note keeps each line's original ending and uses the common 
   textarea.dispatchEvent(inputEvent(document));
   await controller.save();
 
-  // Each existing line keeps its own ending; the appended line uses the most
-  // common ending in the note (a three-way tie here: CRLF wins over LF and CR).
-  assert.deepEqual(api.calls.at(-1), ['writeNote', 'notes/daily.md', 'a\r\nb\nc\rd\r\n', 'v1']);
+  assert.equal(api.calls.filter(([name]) => name === 'writeNote').length, 0);
+  assert.equal(controller.getState().dirty, true);
+  assert.match(q('editor-banner-text').textContent, /mixed line endings/i);
 });
 
 test('non-EOL bytes (NUL, U+2028, tabs, trailing spaces, NFD, emoji) are untouched', async () => {
@@ -783,6 +783,145 @@ test('new edits while confirmation is pending invalidate its acceptance', async 
   assert.equal((await switching).canceled, true);
   assert.equal(api.calls.length, before);
   assert.equal(q('note-editor').value, 'newer draft');
+});
+
+test('save invalidates a pending confirmed switch before its read completes', async () => {
+  let finishRead, finishWrite;
+  const { controller, q, document, api } = await openVaultAndNote({ handlers: {
+    readNote: path => path === 'welcome.md' ? new Promise(resolve => { finishRead = resolve; }) : NOTE,
+    writeNote: () => new Promise(resolve => { finishWrite = resolve; }),
+  } });
+  q('note-editor').value = 'draft A';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  const switching = controller.openNote('welcome.md');
+  await new Promise(resolve => setImmediate(resolve));
+  const saving = controller.save();
+  finishRead(SECOND);
+  await switching;
+  finishWrite({ ok: true, note: { ...NOTE.note, version: 'v2' } });
+  await saving;
+  assert.equal(controller.getState().note, 'notes/daily.md');
+  assert.equal(q('note-editor').value, 'draft A');
+  assert.deepEqual(api.calls.filter(([name]) => name === 'writeNote').map(call => call.slice(1)), [['notes/daily.md', 'draft A', 'v1']]);
+});
+
+test('late switch read cannot replace a completed save or poison the next save', async () => {
+  let finishRead;
+  const { controller, q, document, api } = await openVaultAndNote({ handlers: {
+    readNote: path => path === 'welcome.md' ? new Promise(resolve => { finishRead = resolve; }) : NOTE,
+    writeNote: (path, content) => ({ ok: true, note: { ...NOTE.note, path, content, version: 'v2' } }),
+  } });
+  q('note-editor').value = 'draft A';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  const switching = controller.openNote('welcome.md');
+  await new Promise(resolve => setImmediate(resolve));
+  await controller.save();
+  finishRead(SECOND);
+  await switching;
+  assert.equal(controller.getState().note, 'notes/daily.md');
+  assert.equal(q('note-editor').value, 'draft A');
+  q('note-editor').value = 'newer A';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  await controller.save();
+  assert.deepEqual(api.calls.filter(([name]) => name === 'writeNote').map(c => c.slice(1)), [
+    ['notes/daily.md', 'draft A', 'v1'], ['notes/daily.md', 'newer A', 'v2'],
+  ]);
+});
+
+test('save invalidates pending reload and retains edits made while writing', async () => {
+  let finishReload, finishWrite, reads = 0;
+  const { controller, q, document, api } = await openVaultAndNote({ handlers: {
+    readNote: () => ++reads === 1 ? NOTE : new Promise(resolve => { finishReload = resolve; }),
+    writeNote: () => new Promise(resolve => { finishWrite = resolve; }),
+  } });
+  const reloading = controller.reload();
+  q('note-editor').value = 'draft';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  const saving = controller.save();
+  q('note-editor').value = 'newer draft';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  finishReload({ ok: true, note: { ...NOTE.note, content: 'stale', version: 'old' } });
+  await reloading;
+  finishWrite({ ok: true, note: { ...NOTE.note, version: 'v2' } });
+  await saving;
+  assert.equal(q('note-editor').value, 'newer draft');
+  assert.equal(controller.getState().dirty, true);
+  assert.equal(controller.getState().version, 'v2');
+  assert.deepEqual(api.calls.filter(([name]) => name === 'writeNote').map(c => c.slice(1)), [['notes/daily.md', 'draft', 'v1']]);
+});
+
+test('latest of overlapping note reads wins and response identity is checked', async () => {
+  let first, second;
+  const { controller, q } = await openVaultAndNote({ handlers: {
+    readNote: path => path === 'welcome.md' ? new Promise(resolve => { first = resolve; }) :
+      path === 'other.md' ? new Promise(resolve => { second = resolve; }) : NOTE,
+  } });
+  const a = controller.openNote('welcome.md');
+  const b = controller.openNote('other.md');
+  second({ ok: true, note: { ...SECOND.note, path: 'other.md', content: 'other' } });
+  await b;
+  first(SECOND);
+  await a;
+  assert.equal(controller.getState().note, 'other.md');
+  assert.equal(q('note-editor').value, 'other');
+  const mismatch = controller.openNote('welcome.md');
+  first({ ok: true, note: { ...SECOND.note, path: 'wrong.md' } });
+  assert.equal((await mismatch).error.code, 'NOTE_IDENTITY_MISMATCH');
+  assert.equal(controller.getState().note, 'other.md');
+});
+
+test('opening a new vault invalidates an old vault read', async () => {
+  let finishRead, openings = 0;
+  const { controller, q } = await openVaultAndNote({ handlers: {
+    openVault: () => ++openings === 1 ? VAULT : { ok: true, vault: { name: 'Other', files: [] } },
+    readNote: path => path === 'welcome.md' ? new Promise(resolve => { finishRead = resolve; }) : NOTE,
+  } });
+  const switching = controller.openNote('welcome.md');
+  await controller.openVault();
+  finishRead(SECOND);
+  await switching;
+  assert.equal(controller.getState().vault, 'Other');
+  assert.equal(controller.getState().note, null);
+  assert.equal(q('note-editor').value, '');
+});
+
+test('a stale focus stat cannot reload after a save', async () => {
+  let finishStat;
+  const { controller, q, document, api } = await openVaultAndNote({ handlers: {
+    statNote: () => new Promise(resolve => { finishStat = resolve; }),
+  } });
+  const checking = controller.checkForExternalChange();
+  q('note-editor').value = 'draft';
+  q('note-editor').dispatchEvent(inputEvent(document));
+  await controller.save();
+  finishStat({ ok: true, note: { version: 'external' } });
+  await checking;
+  assert.equal(controller.getState().note, 'notes/daily.md');
+  assert.equal(q('note-editor').value, 'draft');
+  assert.equal(api.calls.filter(([name]) => name === 'readNote').length, 1);
+});
+
+test('mixed endings refuse edited saves without losing the draft', async () => {
+  const { controller, q, document, api } = await openVaultAndNote({ handlers: { readNote: () => noteWith('a\r\nb\nc\r') } });
+  for (const text of ['NEW\na\nb\nc\n', 'a\nc\n']) {
+    q('note-editor').value = text;
+    q('note-editor').dispatchEvent(inputEvent(document));
+    await controller.save();
+    assert.equal(q('note-editor').value, text);
+    assert.equal(controller.getState().dirty, true);
+    assert.match(q('editor-banner-text').textContent, /mixed.*line ending/i);
+  }
+  assert.equal(api.calls.filter(([name]) => name === 'writeNote').length, 0);
+});
+
+test('listed paths retain leading whitespace exactly', async () => {
+  const vault = { ok: true, vault: { name: 'v', files: [{ path: ' a.md', name: ' a.md' }, { path: 'a.md', name: 'a.md' }] } };
+  const { controller, q, api } = await mount({ handlers: { openVault: () => vault, readNote: path => ({ ok: true, note: { ...NOTE.note, path } }) } });
+  await controller.openVault();
+  q('file-items').querySelector('li').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(api.calls.at(-1), ['readNote', ' a.md']);
+  assert.equal(controller.getState().note, ' a.md');
 });
 
 test('failed target read after confirmed discard keeps the original draft', async () => {
