@@ -157,6 +157,33 @@ test('creating a note refreshes the list, opens it and closes the dialog', async
   );
 });
 
+test('a newly created note can be renamed and saved with a refreshed list', async () => {
+  const { q, controller, api } = await openVaultAndNote();
+  q('new-note-button').click();
+  q('note-path-input').value = 'new.md';
+  q('note-path-submit').click();
+  await tick();
+  assert.equal(controller.getState().note, 'new.md');
+
+  q('rename-note-button').click();
+  q('note-path-input').value = 'renamed.md';
+  q('note-path-submit').click();
+  await tick();
+  assert.equal(controller.getState().note, 'renamed.md');
+  assert.equal(api.notes.has('new.md'), false);
+  assert.ok(api.notes.has('renamed.md'));
+  assert.equal(api.calls.filter(([name]) => name === 'listNotes').length, 2);
+  const rows = [...q('file-items').querySelectorAll('li.file-item')];
+  assert.ok(rows.some((row) => row.dataset.path === 'renamed.md'));
+  assert.ok(!rows.some((row) => row.dataset.path === 'new.md'));
+
+  makeDirty({ q });
+  q('save-note-button').click();
+  await tick();
+  assert.equal(api.notes.get('renamed.md').content, '# Daily edited\n');
+  assert.equal(controller.getState().dirty, false);
+});
+
 test('an existing path is reported inline and the dialog stays open', async () => {
   const { q, controller, api } = await openVaultAndNote({
     handlers: {
