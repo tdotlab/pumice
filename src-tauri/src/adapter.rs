@@ -115,6 +115,18 @@ impl Session {
             }
         })
     }
+    pub fn create(&self, path: &str, content: &str) -> Value {
+        self.with_vault(|v| match v.create_note(path, content) {
+            Ok(note) => json!({"ok":true,"note":object(note)}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn rename(&self, from: &str, to: &str) -> Value {
+        self.with_vault(|v| match v.rename_note(from, to) {
+            Ok(note) => json!({"ok":true,"note":object(note)}),
+            Err(e) => fail(e),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +168,92 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
             "draft"
+        );
+    }
+
+    #[test]
+    fn session_contract_creates_and_renames_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::create_dir(dir.path().join("moved")).unwrap();
+        std::fs::write(dir.path().join("notes/a.md"), "original").unwrap();
+        let session = Session::default();
+        assert_eq!(session.create("new.md", "")["error"]["code"], "NO_VAULT");
+        assert_eq!(session.open(dir.path())["ok"], true);
+
+        let created = session.create("notes/new.md", "# New\n");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["note"]["path"], "notes/new.md");
+        assert_eq!(created["note"]["name"], "new.md");
+        assert!(created["note"].get("relativePath").is_none());
+        assert!(created["note"]["version"].is_string());
+        assert_eq!(created["note"]["size"], 6);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/new.md")).unwrap(),
+            "# New\n"
+        );
+
+        // An existing target is never overwritten, even by a create.
+        let clash = session.create("notes/a.md", "overwrite");
+        assert_eq!(clash["error"]["code"], "EEXIST");
+        assert_eq!(clash["error"]["path"], "notes/a.md");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            session.create("notes/readme.txt", "x")["error"]["code"],
+            "NOT_MARKDOWN"
+        );
+        assert_eq!(
+            session.create("missing/new.md", "x")["error"]["code"],
+            "ENOENT"
+        );
+        assert_eq!(session.create("../escape.md", "x")["error"]["code"], "SECURITY");
+
+        let renamed = session.rename("notes/new.md", "moved/renamed.md");
+        assert_eq!(renamed["ok"], true);
+        assert_eq!(renamed["note"]["path"], "moved/renamed.md");
+        assert_eq!(renamed["note"]["name"], "renamed.md");
+        assert_eq!(renamed["note"]["size"], 6);
+        assert!(!dir.path().join("notes/new.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("moved/renamed.md")).unwrap(),
+            "# New\n"
+        );
+
+        let files = session.list();
+        let paths: Vec<&str> = files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"moved/renamed.md"));
+        assert!(!paths.contains(&"notes/new.md"));
+
+        // Rename never clobbers the destination and leaves the source in place.
+        let clash = session.rename("moved/renamed.md", "notes/a.md");
+        assert_eq!(clash["error"]["code"], "EEXIST");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("moved/renamed.md")).unwrap(),
+            "# New\n"
+        );
+        assert_eq!(
+            session.rename("moved/gone.md", "moved/other.md")["error"]["code"],
+            "ENOENT"
+        );
+        assert_eq!(
+            session.rename("moved/renamed.md", "moved/other.txt")["error"]["code"],
+            "NOT_MARKDOWN"
+        );
+        assert_eq!(
+            session.rename("../escape.md", "moved/x.md")["error"]["code"],
+            "SECURITY"
         );
     }
 }

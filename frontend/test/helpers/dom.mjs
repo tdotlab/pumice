@@ -12,3 +12,19 @@ export async function loadShellDom() {
   const dom = new JSDOM(html, { url: 'http://localhost/', pretendToBeVisual: true });
   return dom;
 }
+
+/**
+ * jsdom 26 reflects the `open` attribute but implements neither showModal()
+ * nor close(). Tests need the same modal lifecycle the webview provides:
+ * showModal marks the element open, close clears it and fires `close`.
+ */
+export function installDialogSupport(window) {
+  const { HTMLDialogElement } = window;
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute('open');
+    this.dispatchEvent(new window.Event('close'));
+  };
+}

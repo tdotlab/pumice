@@ -5,6 +5,7 @@
  *  - ask the main process to open a vault, then render its Markdown files
  *  - load a note into the textarea and mark it dirty while the text differs
  *  - save through the vault API with the version the note was read at
+ *  - create an empty note and rename a note through explicit path dialogs
  *  - preserve uniform line endings and refuse edited mixed-ending saves
  *  - detect earlier external changes; a conflict keeps the draft and offers
  *    reload or overwrite (the check is not an atomic compare-and-swap)
@@ -20,6 +21,11 @@ const EMPTY_TITLE = 'Nothing open';
 const DIRTY_LABEL = 'Unsaved changes';
 const STATUS_META_UTF8 = 'Markdown · UTF-8';
 const STATUS_META_NOT_UTF8 = 'Markdown · not UTF-8';
+const DEFAULT_NEW_PATH = 'untitled.md';
+const EXTENSION_GUIDANCE =
+  'Pumice only edits Markdown notes. Use a .md, .markdown, .mdown or .mkd extension.';
+const EEXIST_MESSAGE = 'A note with that name already exists.';
+const DISCARD_BEFORE_CREATE = 'Save or discard the current note before creating another.';
 
 /**
  * Line endings a note may use. A textarea can only hold LF: the HTML value
@@ -87,6 +93,16 @@ export function createVaultController({ document, api, view, confirm = () => fal
     documentTitle: requireElement(document, 'document-title'),
     saveButton: requireElement(document, 'save-note-button'),
     reloadButton: requireElement(document, 'reload-note-button'),
+    renameButton: requireElement(document, 'rename-note-button'),
+    newNoteButton: requireElement(document, 'new-note-button'),
+    pathDialog: requireElement(document, 'note-path-dialog'),
+    pathForm: requireElement(document, 'note-path-form'),
+    pathTitle: requireElement(document, 'note-path-title'),
+    pathInput: requireElement(document, 'note-path-input'),
+    pathHelp: requireElement(document, 'note-path-help'),
+    pathError: requireElement(document, 'note-path-error'),
+    pathSubmit: requireElement(document, 'note-path-submit'),
+    pathCancel: requireElement(document, 'note-path-cancel'),
     dirtyBadge: requireElement(document, 'note-dirty'),
     banner: requireElement(document, 'editor-banner'),
     bannerText: requireElement(document, 'editor-banner-text'),
@@ -100,10 +116,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     dirty: false,
     saving: false,
     externalChange: false,
+    // { kind: 'create' } or { kind: 'rename', from }. Non-null while the
+    // path dialog is open; it also blocks the other navigation actions.
+    pathMode: null,
   };
   let destroyed = false;
   let openingVault = false;
   let confirming = false;
+  let submittingPath = false;
   let readSequence = 0;
 
   // ---- presentation helpers -------------------------------------------------
@@ -138,8 +158,13 @@ export function createVaultController({ document, api, view, confirm = () => fal
   }
 
   function updateButtons() {
+    const busy = state.saving || openingVault || confirming || state.pathMode !== null;
     elements.saveButton.disabled = !(state.note && state.dirty) || state.saving;
     elements.reloadButton.disabled = !state.note || state.saving;
+    elements.renameButton.disabled = !state.note || busy;
+    // Creation needs an open vault; the sidebar button says so before use.
+    elements.newNoteButton.disabled = !state.vault || busy;
+    elements.pathSubmit.disabled = submittingPath;
   }
 
   function setDirty(dirty, { updateStatus = true } = {}) {
@@ -164,6 +189,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
   }
 
   function resetEditor() {
+    closePathDialog();
     state.note = null;
     state.externalChange = false;
     elements.textarea.value = '';
@@ -239,6 +265,213 @@ export function createVaultController({ document, api, view, confirm = () => fal
     return confirmAction('Discard the unsaved changes in the current note?', {
       title: 'Discard unsaved changes?', acceptLabel: 'Discard changes',
     });
+  }
+
+  // ---- creating and renaming ------------------------------------------------
+
+  function setPathError(message) {
+    elements.pathError.textContent = message ?? '';
+    elements.pathError.hidden = !message;
+  }
+
+  function notePathErrorMessage(result, kind) {
+    const code = result?.error?.code;
+    if (code === 'EEXIST') return EEXIST_MESSAGE;
+    if (code === 'NOT_MARKDOWN') return EXTENSION_GUIDANCE;
+    if (kind === 'rename' && code === 'ENOENT') {
+      return 'That note is no longer on disk. Reload the vault list and try again.';
+    }
+    return errorMessage(result, 'unknown error');
+  }
+
+  /** Re-list the vault, keeping the open note's row active. Never throws. */
+  async function refreshFileList() {
+    if (!state.vault) return { ok: false, error: { code: 'NO_VAULT' } };
+    const result = await callApi(api.listNotes);
+    const files = result?.ok ? result.files : null;
+    if (!Array.isArray(files)) {
+      return { ok: false, error: result?.error ?? { code: 'BRIDGE_ERROR' } };
+    }
+    state.vault = { ...state.vault, files };
+    view.setVault({ name: state.vault.name, files });
+    markActive(state.note ? state.note.path : null);
+    return { ok: true, files };
+  }
+
+  function closePathDialog() {
+    if (state.pathMode === null) return;
+    state.pathMode = null;
+    submittingPath = false;
+    setPathError('');
+    if (elements.pathDialog.open) elements.pathDialog.close();
+    updateButtons();
+  }
+
+  function openPathDialog(kind) {
+    if (destroyed || state.pathMode !== null || state.saving || openingVault || confirming) return false;
+    if (kind === 'create' && !state.vault) return false;
+    if (kind === 'rename' && !state.note) return false;
+
+    state.pathMode = { kind, from: kind === 'rename' ? state.note.path : null };
+    elements.pathTitle.textContent = kind === 'rename' ? 'Rename note' : 'New note';
+    elements.pathSubmit.textContent = kind === 'rename' ? 'Rename' : 'Create';
+    elements.pathInput.value = kind === 'rename' ? state.note.path : DEFAULT_NEW_PATH;
+    setPathError('');
+    updateButtons();
+    try {
+      elements.pathDialog.showModal();
+    } catch (error) {
+      state.pathMode = null;
+      updateButtons();
+      setStatus(`Could not open the note dialog: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      return false;
+    }
+    if (typeof elements.pathInput.focus === 'function') elements.pathInput.focus();
+    if (typeof elements.pathInput.select === 'function') elements.pathInput.select();
+    return true;
+  }
+
+  /**
+   * Create an empty note and, when it worked, open it.
+   *
+   * A dirty editor is confirmed before anything is written, so declining the
+   * discard leaves the vault untouched. The note is read back from the vault
+   * listing rather than trusting the typed path, and the dialog decides
+   * whether to stay open on failure.
+   */
+  async function createNote(rawPath) {
+    if (destroyed || state.saving || openingVault || confirming) return { ok: false, ignored: true };
+    if (!state.vault) {
+      return { ok: false, error: { code: 'NO_VAULT', message: 'Open a vault before creating a note.' } };
+    }
+    const notePath = typeof rawPath === 'string' ? rawPath : '';
+    if (notePath.trim() === '') {
+      return { ok: false, error: { code: 'INVALID_PATH', message: 'Enter a note path.' } };
+    }
+    if (state.dirty && !(await confirmDiscardIfDirty())) {
+      setStatus(DISCARD_BEFORE_CREATE, 'warning');
+      return { ok: false, canceled: true };
+    }
+
+    const result = await callApi(api.createNote, notePath, '');
+    if (!result?.ok) {
+      const message = notePathErrorMessage(result, 'create');
+      setStatus(`Could not create ${displayPath(notePath)}: ${message}`, 'error');
+      return result;
+    }
+
+    const created = result.note ?? {};
+    const createdPath = typeof created.path === 'string' && created.path !== '' ? created.path : notePath;
+    const refreshed = await refreshFileList();
+    const opened = await loadNoteFromDisk(createdPath);
+    const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
+    if (opened?.ok) {
+      setStatus(`Created ${displayPath(createdPath)}${refreshNote}`, refreshed.ok ? 'ready' : 'warning');
+    } else {
+      setStatus(
+        `Created ${displayPath(createdPath)}, but it could not be opened${refreshNote}`,
+        refreshed.ok ? 'error' : 'warning',
+      );
+    }
+    return result;
+  }
+
+  /**
+   * Rename a note and keep the open editor consistent with the new path.
+   *
+   * Renaming does not change bytes, so a clean note stays clean and a dirty
+   * note keeps its text and dirty state under the new path; the next save uses
+   * the returned on-disk version. If the version returned by the rename does
+   * not match the version the editor last read, the bytes changed on disk
+   * before the rename: the old version is kept so a checked save still
+   * reports the conflict instead of silently overwriting newer text.
+   */
+  async function renameNote(from, to) {
+    if (destroyed || state.saving || openingVault || confirming) return { ok: false, ignored: true };
+    if (typeof from !== 'string' || from === '') {
+      return { ok: false, error: { code: 'INVALID_PATH', message: 'Open a note before renaming it.' } };
+    }
+    const toPath = typeof to === 'string' ? to : '';
+    if (toPath.trim() === '') {
+      return { ok: false, error: { code: 'INVALID_PATH', message: 'Enter a note path.' } };
+    }
+
+    const result = await callApi(api.renameNote, from, toPath);
+    if (!result?.ok) {
+      const message = notePathErrorMessage(result, 'rename');
+      setStatus(`Could not rename ${displayPath(from)}: ${message}`, 'error');
+      return result;
+    }
+
+    const renamed = result.note ?? {};
+    const renamedPath = typeof renamed.path === 'string' && renamed.path !== '' ? renamed.path : toPath;
+    let changedOnDisk = false;
+    if (state.note && state.note.path === from) {
+      const renamedVersion = typeof renamed.version === 'string' ? renamed.version : null;
+      changedOnDisk = renamedVersion !== null && renamedVersion !== state.note.version;
+      state.note = {
+        ...state.note,
+        path: renamedPath,
+        name: renamed.name ?? state.note.name,
+        version: changedOnDisk ? state.note.version : renamedVersion ?? state.note.version,
+        size: renamed.size ?? state.note.size,
+        mtimeMs: renamed.mtimeMs ?? state.note.mtimeMs,
+      };
+      elements.documentTitle.textContent = displayPath(renamedPath);
+      elements.documentTitle.title = elements.documentTitle.textContent;
+      // Keep the dirty badge and buttons truthful for the same editor text.
+      setDirty(state.dirty, { updateStatus: false });
+      if (changedOnDisk) {
+        state.externalChange = true;
+        showBanner(
+          `“${displayPath(renamedPath)}” was changed on disk before it was renamed. Your edits are still ` +
+            'unsaved and the save check still expects the version you read, so a checked save will report ' +
+            'the conflict instead of overwriting the newer text.',
+          { reload: true, overwrite: true },
+        );
+      }
+    }
+
+    const refreshed = await refreshFileList();
+    const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
+    const dirtyNote = state.note && state.note.path === renamedPath && state.dirty
+      ? ' — unsaved edits are still unsaved'
+      : '';
+    setStatus(
+      `Renamed ${displayPath(from)} to ${displayPath(renamedPath)}` +
+        `${dirtyNote}${changedOnDisk ? ' — the file changed on disk during the rename' : ''}${refreshNote}`,
+      refreshed.ok && !changedOnDisk ? 'ready' : 'warning',
+    );
+    return result;
+  }
+
+  async function handlePathSubmit(event) {
+    if (event) event.preventDefault();
+    const mode = state.pathMode;
+    if (!mode || submittingPath) return;
+    const raw = elements.pathInput.value;
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      setPathError('Enter a note path.');
+      return;
+    }
+
+    submittingPath = true;
+    setPathError('');
+    updateButtons();
+    try {
+      const result =
+        mode.kind === 'create' ? await createNote(raw) : await renameNote(mode.from, raw);
+      if (result?.ok) {
+        closePathDialog();
+      } else if (result?.canceled) {
+        setPathError(DISCARD_BEFORE_CREATE);
+      } else {
+        setPathError(notePathErrorMessage(result, mode.kind));
+      }
+    } finally {
+      submittingPath = false;
+      updateButtons();
+    }
   }
 
   // ---- the workflow ---------------------------------------------------------
@@ -578,7 +811,29 @@ export function createVaultController({ document, api, view, confirm = () => fal
     overwrite();
   }
 
+  function handleNewNoteClick() {
+    openPathDialog('create');
+  }
+
+  function handleRenameClick() {
+    openPathDialog('rename');
+  }
+
+  function handlePathCancelClick() {
+    closePathDialog();
+  }
+
+  function handlePathDialogClose() {
+    // Covers Escape and any programmatic close.
+    state.pathMode = null;
+    submittingPath = false;
+    setPathError('');
+    updateButtons();
+  }
+
   function handleShortcut(event) {
+    // The modal owns the keyboard while it is open.
+    if (state.pathMode !== null) return;
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
     const key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
     if (key !== 's' || !state.note) return;
@@ -591,9 +846,15 @@ export function createVaultController({ document, api, view, confirm = () => fal
   elements.textarea.addEventListener('input', handleInput);
   elements.saveButton.addEventListener('click', handleSaveClick);
   elements.reloadButton.addEventListener('click', handleReloadClick);
+  elements.renameButton.addEventListener('click', handleRenameClick);
+  elements.newNoteButton.addEventListener('click', handleNewNoteClick);
+  elements.pathForm.addEventListener('submit', handlePathSubmit);
+  elements.pathCancel.addEventListener('click', handlePathCancelClick);
+  elements.pathDialog.addEventListener('close', handlePathDialogClose);
   elements.bannerReload.addEventListener('click', handleReloadClick);
   elements.bannerOverwrite.addEventListener('click', handleOverwriteClick);
   document.addEventListener('keydown', handleShortcut);
+  updateButtons();
 
   function destroy() {
     destroyed = true;
@@ -602,6 +863,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.textarea.removeEventListener('input', handleInput);
     elements.saveButton.removeEventListener('click', handleSaveClick);
     elements.reloadButton.removeEventListener('click', handleReloadClick);
+    elements.renameButton.removeEventListener('click', handleRenameClick);
+    elements.newNoteButton.removeEventListener('click', handleNewNoteClick);
+    elements.pathForm.removeEventListener('submit', handlePathSubmit);
+    elements.pathCancel.removeEventListener('click', handlePathCancelClick);
+    elements.pathDialog.removeEventListener('close', handlePathDialogClose);
     elements.bannerReload.removeEventListener('click', handleReloadClick);
     elements.bannerOverwrite.removeEventListener('click', handleOverwriteClick);
     document.removeEventListener('keydown', handleShortcut);
@@ -619,17 +885,22 @@ export function createVaultController({ document, api, view, confirm = () => fal
       saving: state.saving,
       externalChange: state.externalChange,
       bannerVisible: !elements.banner.hidden,
+      pathDialog: state.pathMode ? state.pathMode.kind : null,
     };
   }
 
   return {
     checkForExternalChange,
+    closePathDialog,
+    createNote,
     destroy,
     getState,
     openNote,
+    openPathDialog,
     openVault,
     overwrite,
     reload,
+    renameNote,
     save,
   };
 }

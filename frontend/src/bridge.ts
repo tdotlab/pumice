@@ -10,6 +10,8 @@ export interface VaultBridge {
   readNote(path: string): Promise<Result<{ note: Note }>>;
   writeNote(path: string, content: string, expectedVersion: string | null): Promise<Result<{ note: NoteMetadata }>>;
   statNote(path: string): Promise<Result<{ note: NoteMetadata | null }>>;
+  createNote(path: string, content: string): Promise<Result<{ note: NoteMetadata }>>;
+  renameNote(from: string, to: string): Promise<Result<{ note: NoteMetadata }>>;
 }
 export type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -33,5 +35,7 @@ export function createBridge(invoke: Invoke): VaultBridge {
     readNote: path => call('vault_read', { path }),
     writeNote: (path, content, expectedVersion) => call('vault_write', { path, content, expectedVersion }),
     statNote: path => call('vault_stat', { path }),
+    createNote: (path, content) => call('vault_create', { path, content }),
+    renameNote: (from, to) => call('vault_rename', { from, to }),
   };
 }
