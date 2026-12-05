@@ -55,6 +55,7 @@ fn ioe(e: std::io::Error, path: Option<&str>) -> VaultError {
             ErrorKind::NotFound | ErrorKind::NotADirectory => "ENOENT",
             ErrorKind::PermissionDenied => "EACCES",
             ErrorKind::IsADirectory => "EISDIR",
+            ErrorKind::AlreadyExists => "EEXIST",
             _ => "VAULT_ERROR",
         }
     };
@@ -75,6 +76,7 @@ mod io_error_tests {
             (ErrorKind::NotADirectory, "ENOENT"),
             (ErrorKind::PermissionDenied, "EACCES"),
             (ErrorKind::IsADirectory, "EISDIR"),
+            (ErrorKind::AlreadyExists, "EEXIST"),
             (ErrorKind::Other, "VAULT_ERROR"),
         ] {
             assert_eq!(
@@ -252,6 +254,44 @@ pub struct WriteResult {
     pub mtime_ms: f64,
 }
 impl Vault {
+    fn checked_parent(&self, parent: &Path, api: &str) -> Result<PathBuf, VaultError> {
+        let real = fs::canonicalize(parent).map_err(|e| ioe(e, Some(api)))?;
+        if !real.starts_with(&self.root) {
+            return Err(error("SECURITY", Some(api)));
+        }
+        Ok(real)
+    }
+    fn build_temp(
+        &self,
+        parent: &Path,
+        api: &str,
+        mode: u32,
+    ) -> Result<tempfile::NamedTempFile, VaultError> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".pumice-").suffix(".tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        builder.tempfile_in(parent).map_err(|e| ioe(e, Some(api)))
+    }
+    fn write_result(
+        &self,
+        target: &Path,
+        api: String,
+        content: &[u8],
+    ) -> Result<WriteResult, VaultError> {
+        let meta = fs::metadata(target).map_err(|e| ioe(e, Some(&api)))?;
+        Ok(WriteResult {
+            relative_path: api,
+            version: hash(content),
+            size: content.len() as u64,
+            mtime_ms: mtime(&meta),
+        })
+    }
     pub fn write(
         &self,
         path: &str,
@@ -261,10 +301,7 @@ impl Vault {
         use std::io::Write;
         let (target, api) = self.resolve(path)?;
         let parent = target.parent().unwrap();
-        let parent_real = fs::canonicalize(parent).map_err(|e| ioe(e, Some(&api)))?;
-        if !parent_real.starts_with(&self.root) {
-            return Err(error("SECURITY", Some(&api)));
-        }
+        self.checked_parent(parent, &api)?;
         let existing = match self.existing(&target, &api) {
             Ok(v) => Some(v),
             Err(e) if e.code == "ENOENT" => None,
@@ -308,23 +345,11 @@ impl Vault {
             e.actual_mtime_ms = actual_mtime;
             return Err(e);
         }
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".pumice-").suffix(".tmp");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(if existing.is_some() {
-                0o600
-            } else {
-                0o666
-            }));
-        }
-        let mut temp = builder
-            .tempfile_in(parent)
-            .map_err(|e| ioe(e, Some(&api)))?;
+        let mut temp =
+            self.build_temp(parent, &api, if existing.is_some() { 0o600 } else { 0o666 })?;
         temp.write_all(content.as_bytes())
             .map_err(|e| ioe(e, Some(&api)))?;
-        if let Some((_, meta)) = existing {
+        if let Some((_, meta)) = &existing {
             temp.as_file()
                 .set_permissions(meta.permissions())
                 .map_err(|e| ioe(e, Some(&api)))?;
@@ -332,17 +357,159 @@ impl Vault {
         temp.as_file().sync_all().map_err(|e| ioe(e, Some(&api)))?;
         temp.persist(&target)
             .map_err(|e| ioe(e.error, Some(&api)))?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+        fsync_dir(parent);
+        self.write_result(&target, api, content.as_bytes())
+    }
+    /// Creates a new Markdown note without ever overwriting an existing path.
+    ///
+    /// The target must not exist (`EEXIST` for a regular file, `EISDIR` for a
+    /// directory, `SECURITY` for a symlink). Unlike `read`/`write`, any `..`
+    /// component is rejected outright instead of being normalized. The write is
+    /// atomic: content goes to a temp file in the target directory, is synced,
+    /// then published with a no-clobber rename/link (`persist_noclobber`). On
+    /// Linux this uses `renameat2(RENAME_NOREPLACE)`; where that flag is
+    /// unsupported tempfile falls back to `hard_link`, which also refuses an
+    /// existing name (so creation may fail with `VAULT_ERROR` on filesystems
+    /// without hard links, but never falls back to overwriting). The pre-check
+    /// is only used to return precise error codes and is never trusted for
+    /// overwrite safety.
+    pub fn create_note(&self, path: &str, content: &str) -> Result<WriteResult, VaultError> {
+        use std::io::Write;
+        reject_parent_components(path)?;
+        let (target, api) = self.resolve(path)?;
+        let parent = target.parent().unwrap();
+        self.checked_parent(parent, &api)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => return Err(occupied_error(&meta, &api)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ioe(e, Some(&api))),
         }
-        let meta = fs::metadata(&target).map_err(|e| ioe(e, Some(&api)))?;
+        let mut temp = self.build_temp(parent, &api, 0o666)?;
+        temp.write_all(content.as_bytes())
+            .map_err(|e| ioe(e, Some(&api)))?;
+        temp.as_file().sync_all().map_err(|e| ioe(e, Some(&api)))?;
+        temp.persist_noclobber(&target)
+            .map_err(|e| ioe(e.error, Some(&api)))?;
+        fsync_dir(parent);
+        self.write_result(&target, api, content.as_bytes())
+    }
+    /// Renames an existing Markdown note within the vault.
+    ///
+    /// Both paths are validated like `read`/`write`, except any `..` component
+    /// is rejected outright with `SECURITY`. The source must be a regular file
+    /// (symlinks are refused with `SECURITY`) and the target must not exist
+    /// (`EEXIST`), so content is never silently replaced. The move is an atomic
+    /// `rename` on the same filesystem; on Linux `renameat2(RENAME_NOREPLACE)`
+    /// closes the check-then-rename race, with a documented check-then-rename
+    /// fallback where the flag is unsupported. Content and permissions are
+    /// preserved. `from == to` returns the current metadata as a no-op, or
+    /// `ENOENT` when the note is missing.
+    pub fn rename_note(&self, from: &str, to: &str) -> Result<WriteResult, VaultError> {
+        reject_parent_components(from)?;
+        reject_parent_components(to)?;
+        let (source, from_api) = self.resolve(from)?;
+        let (target, to_api) = self.resolve(to)?;
+        if from_api == to_api {
+            let (bytes, meta) = self.existing(&source, &from_api)?;
+            return Ok(WriteResult {
+                relative_path: from_api,
+                version: hash(&bytes),
+                size: bytes.len() as u64,
+                mtime_ms: mtime(&meta),
+            });
+        }
+        // Validates existence, regular-file type, symlinks, and root containment.
+        self.existing(&source, &from_api)?;
+        let parent = target.parent().unwrap();
+        self.checked_parent(parent, &to_api)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(error("SECURITY", Some(&to_api)))
+            }
+            Ok(_) => return Err(error("EEXIST", Some(&to_api))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ioe(e, Some(&to_api))),
+        }
+        rename_noreplace(&source, &target).map_err(|e| ioe(e, Some(&to_api)))?;
+        fsync_dir(parent);
+        let (bytes, meta) = self.existing(&target, &to_api)?;
         Ok(WriteResult {
-            relative_path: api,
-            version: hash(content.as_bytes()),
-            size: content.len() as u64,
+            relative_path: to_api,
+            version: hash(&bytes),
+            size: bytes.len() as u64,
             mtime_ms: mtime(&meta),
         })
     }
+}
+
+fn reject_parent_components(path: &str) -> Result<(), VaultError> {
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(error("SECURITY", Some(path)));
+    }
+    Ok(())
+}
+
+fn occupied_error(meta: &fs::Metadata, api: &str) -> VaultError {
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        error("SECURITY", Some(api))
+    } else if meta.is_dir() {
+        error("EISDIR", Some(api))
+    } else if meta.is_file() {
+        error("EEXIST", Some(api))
+    } else {
+        error("INVALID_TARGET", Some(api))
+    }
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+        // RENAME_NOREPLACE is not supported on every filesystem; fall back to
+        // the documented check-then-rename race rather than failing outright.
+        return check_then_rename(from, to);
+    }
+    Err(err)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    check_then_rename(from, to)
+}
+
+fn check_then_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
