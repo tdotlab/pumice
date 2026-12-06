@@ -38,6 +38,8 @@ mod frontmatter;
 mod links;
 mod model;
 mod notes;
+#[cfg(target_os = "linux")]
+mod safeio;
 mod search;
 mod vault;
 

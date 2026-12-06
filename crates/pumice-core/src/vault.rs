@@ -19,6 +19,10 @@ use std::{
 #[derive(Debug)]
 pub struct Vault {
     pub root: PathBuf,
+    /// Pinned root descriptor (Linux): every note/folder operation resolves
+    /// relative to this handle, so a root path swap cannot redirect a write.
+    #[cfg(target_os = "linux")]
+    pub(crate) root_dir: crate::safeio::Dir,
     pub(crate) extensions: Vec<String>,
 }
 
@@ -56,10 +60,29 @@ impl Vault {
         if !root.is_dir() {
             return Err(error("ENOTDIR", None));
         }
-        Ok(Self {
+        Self::build(root)
+    }
+
+    /// Constructs the vault around an already-canonicalized root directory.
+    ///
+    /// On Linux this pins an `O_PATH` descriptor for the root; every later
+    /// operation resolves relative to it, which is what makes the "is this
+    /// still inside the vault?" question answerable without re-walking a path.
+    fn build(root: PathBuf) -> Result<Self, VaultError> {
+        #[cfg(target_os = "linux")]
+        return {
+            let root_dir = crate::safeio::Dir::open_root(&root).map_err(|e| ioe(e, None))?;
+            Ok(Self {
+                root,
+                root_dir,
+                extensions: default_extensions(),
+            })
+        };
+        #[cfg(not(target_os = "linux"))]
+        return Ok(Self {
             root,
-            extensions: vec!["md".into(), "markdown".into(), "mdown".into(), "mkd".into()],
-        })
+            extensions: default_extensions(),
+        });
     }
 
     /// Resolves a note path to a filesystem path plus its normalized API path.
@@ -154,6 +177,10 @@ impl Vault {
     }
 
     /// Creates a temporary file next to the target, with the requested mode.
+    ///
+    /// Used by the portable (non-Linux) path; Linux operations stage temp files
+    /// through `safeio::create_temp`, which is descriptor-relative.
+    #[allow(dead_code)]
     pub(crate) fn build_temp(
         &self,
         parent: &Path,
@@ -173,6 +200,7 @@ impl Vault {
     }
 
     /// Builds a [`crate::WriteResult`] from freshly written content.
+    #[allow(dead_code)]
     pub(crate) fn write_result(
         &self,
         target: &Path,
@@ -265,6 +293,16 @@ impl Vault {
     }
 }
 
+/// Default Markdown suffixes for a vault that was not given a custom list.
+pub(crate) fn default_extensions() -> Vec<String> {
+    vec![
+        "md".into(),
+        "markdown".into(),
+        "mdown".into(),
+        "mkd".into(),
+    ]
+}
+
 /// Renders a relative path with `/` separators for the public API.
 pub(crate) fn to_api_path(relative: &Path) -> String {
     relative
@@ -290,6 +328,9 @@ pub(crate) fn reject_parent_components(path: &str) -> Result<(), VaultError> {
 }
 
 /// Classifies an occupied creation target for a precise error code.
+///
+/// Portable path only; Linux uses the `stat`-based classifier in `notes.rs`.
+#[allow(dead_code)]
 pub(crate) fn occupied_error(meta: &fs::Metadata, api: &str) -> VaultError {
     let kind = meta.file_type();
     if kind.is_symlink() {
