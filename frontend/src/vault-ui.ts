@@ -10,11 +10,13 @@
  *  - detect earlier external changes; a conflict keeps the draft and offers
  *    reload or overwrite (the check is not an atomic compare-and-swap)
  *  - notice external edits when the window regains focus
+ *  - switch the editor between source, split and read-only preview views
  *
  * All filesystem work stays in the main process. This module only talks to
  * `window.pumice` (injected here as `api`) and to the shell view.
  */
 
+import { createMarkdownPreview } from './markdown';
 import { displayName, displayPath } from './ui';
 
 const EMPTY_TITLE = 'Nothing open';
@@ -26,6 +28,9 @@ const EXTENSION_GUIDANCE =
   'Pumice only edits Markdown notes. Use a .md, .markdown, .mdown or .mkd extension.';
 const EEXIST_MESSAGE = 'A note with that name already exists.';
 const DISCARD_BEFORE_CREATE = 'Save or discard the current note before creating another.';
+
+/** Editor views. `source` is the textarea, `preview` the rendered note. */
+const VIEW_MODES = ['source', 'split', 'preview'];
 
 /**
  * Line endings a note may use. A textarea can only hold LF: the HTML value
@@ -108,6 +113,13 @@ export function createVaultController({ document, api, view, confirm = () => fal
     bannerText: requireElement(document, 'editor-banner-text'),
     bannerReload: requireElement(document, 'banner-reload-button'),
     bannerOverwrite: requireElement(document, 'banner-overwrite-button'),
+    editorBody: requireElement(document, 'editor-body'),
+    preview: requireElement(document, 'note-preview'),
+    modeButtons: {
+      source: requireElement(document, 'view-source-button'),
+      split: requireElement(document, 'view-split-button'),
+      preview: requireElement(document, 'view-preview-button'),
+    },
   };
 
   const state = {
@@ -119,12 +131,18 @@ export function createVaultController({ document, api, view, confirm = () => fal
     // { kind: 'create' } or { kind: 'rename', from }. Non-null while the
     // path dialog is open; it also blocks the other navigation actions.
     pathMode: null,
+    mode: 'source',
   };
   let destroyed = false;
   let openingVault = false;
   let confirming = false;
   let submittingPath = false;
   let readSequence = 0;
+
+  // The preview never navigates and never touches the filesystem: wiki-link and
+  // external-link clicks are announced as `pumice:open-note` /
+  // `pumice:open-external` events that bubble to `document`.
+  const preview = createMarkdownPreview({ document, container: elements.preview });
 
   // ---- presentation helpers -------------------------------------------------
 
@@ -165,6 +183,48 @@ export function createVaultController({ document, api, view, confirm = () => fal
     // Creation needs an open vault; the sidebar button says so before use.
     elements.newNoteButton.disabled = !state.vault || busy;
     elements.pathSubmit.disabled = submittingPath;
+    const noNote = destroyed || !state.note;
+    for (const button of Object.values(elements.modeButtons)) button.disabled = noNote;
+  }
+
+  /**
+   * Show the panes the current mode asks for. Nothing is shown while no note is
+   * open, which is what the empty state is for.
+   */
+  function updatePanes() {
+    const hasNote = Boolean(state.note);
+    const showSource = hasNote && state.mode !== 'preview';
+    const showPreview = hasNote && state.mode !== 'source';
+    elements.textarea.hidden = !showSource;
+    elements.editorEmpty.hidden = hasNote;
+    elements.preview.hidden = !showPreview;
+    elements.editorBody.classList.toggle('is-split', hasNote && state.mode === 'split');
+  }
+
+  /**
+   * Render the text the user is actually looking at: the editor draft, not the
+   * last saved bytes. Rendering is synchronous because the preview has to match
+   * the textarea; the renderer refuses pathologically large notes itself.
+   */
+  function refreshPreview() {
+    if (destroyed || !state.note || state.mode === 'source') return;
+    preview.render(elements.textarea.value, state.note.path);
+  }
+
+  function setMode(mode) {
+    if (destroyed || !VIEW_MODES.includes(mode)) return false;
+    state.mode = mode;
+    for (const [name, button] of Object.entries(elements.modeButtons)) {
+      const active = name === mode;
+      button.setAttribute('aria-pressed', String(active));
+      button.classList.toggle('is-active', active);
+    }
+    updatePanes();
+    if (state.mode === 'source') preview.clear();
+    else refreshPreview();
+    updateButtons();
+    return true;
+>>>>>>> 095d93c
   }
 
   function setDirty(dirty, { updateStatus = true } = {}) {
@@ -193,8 +253,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     state.note = null;
     state.externalChange = false;
     elements.textarea.value = '';
-    elements.textarea.hidden = true;
-    elements.editorEmpty.hidden = false;
+    updatePanes();
+    preview.clear();
     elements.documentTitle.textContent = EMPTY_TITLE;
     elements.documentTitle.removeAttribute('title');
     elements.documentTitle.removeAttribute('tabindex');
@@ -219,8 +279,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     };
     state.externalChange = false;
     elements.textarea.value = state.note.normalized;
-    elements.textarea.hidden = false;
-    elements.editorEmpty.hidden = true;
+    updatePanes();
+    refreshPreview();
     elements.documentTitle.textContent = displayPath(note.path);
     elements.documentTitle.title = elements.documentTitle.textContent;
     elements.documentTitle.tabIndex = 0;
@@ -783,6 +843,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
   function handleInput() {
     if (destroyed || !state.note || state.saving || openingVault) return;
     setDirty(normalizeEol(elements.textarea.value) !== state.note.normalized);
+    // The preview shows the draft, so it has to follow every keystroke.
+    refreshPreview();
   }
 
   function handleFileClick(event) {
@@ -841,6 +903,16 @@ export function createVaultController({ document, api, view, confirm = () => fal
     save();
   }
 
+  function handleModeClick(event) {
+    const button = event.currentTarget;
+    for (const [mode, candidate] of Object.entries(elements.modeButtons)) {
+      if (candidate === button) {
+        setMode(mode);
+        return;
+      }
+    }
+  }
+
   elements.fileItems.addEventListener('click', handleFileClick);
   elements.fileItems.addEventListener('keydown', handleFileKeydown);
   elements.textarea.addEventListener('input', handleInput);
@@ -853,6 +925,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
   elements.pathDialog.addEventListener('close', handlePathDialogClose);
   elements.bannerReload.addEventListener('click', handleReloadClick);
   elements.bannerOverwrite.addEventListener('click', handleOverwriteClick);
+  for (const button of Object.values(elements.modeButtons)) {
+    button.addEventListener('click', handleModeClick);
+  }
   document.addEventListener('keydown', handleShortcut);
   updateButtons();
 
@@ -870,6 +945,10 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.pathDialog.removeEventListener('close', handlePathDialogClose);
     elements.bannerReload.removeEventListener('click', handleReloadClick);
     elements.bannerOverwrite.removeEventListener('click', handleOverwriteClick);
+    for (const button of Object.values(elements.modeButtons)) {
+      button.removeEventListener('click', handleModeClick);
+    }
+    preview.destroy();
     document.removeEventListener('keydown', handleShortcut);
     if (hostWindow && typeof hostWindow.removeEventListener === 'function') {
       hostWindow.removeEventListener('beforeunload', handleBeforeUnload);
@@ -886,6 +965,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
       externalChange: state.externalChange,
       bannerVisible: !elements.banner.hidden,
       pathDialog: state.pathMode ? state.pathMode.kind : null,
+      mode: state.mode,
+      previewVisible: !elements.preview.hidden,
     };
   }
 
@@ -902,5 +983,6 @@ export function createVaultController({ document, api, view, confirm = () => fal
     reload,
     renameNote,
     save,
+    setMode,
   };
 }

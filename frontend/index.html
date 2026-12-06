@@ -51,6 +51,17 @@
               <span class="document-hint">Markdown</span>
             </div>
             <div class="editor-actions">
+              <div class="view-modes" role="group" aria-label="Editor view">
+                <button class="button button-quiet view-mode" type="button" data-testid="view-source-button" aria-pressed="true" disabled>
+                  Source
+                </button>
+                <button class="button button-quiet view-mode" type="button" data-testid="view-split-button" aria-pressed="false" disabled>
+                  Split
+                </button>
+                <button class="button button-quiet view-mode" type="button" data-testid="view-preview-button" aria-pressed="false" disabled>
+                  Preview
+                </button>
+              </div>
               <span class="note-dirty" data-testid="note-dirty" hidden>Unsaved</span>
               <button class="button button-quiet" type="button" data-testid="rename-note-button" disabled>
                 Rename
@@ -64,7 +75,7 @@
             </div>
           </div>
 
-          <section class="editor-body" aria-label="Note content">
+          <section class="editor-body" data-testid="editor-body" aria-label="Note content">
             <div class="editor-banner" data-testid="editor-banner" role="status" tabindex="0" hidden>
               <p class="editor-banner-text" data-testid="editor-banner-text"></p>
               <div class="editor-banner-actions">
@@ -98,6 +109,14 @@
               wrap="soft"
               hidden
             ></textarea>
+
+            <article
+              class="note-preview"
+              data-testid="note-preview"
+              aria-label="Rendered note"
+              tabindex="0"
+              hidden
+            ></article>
           </section>
         </main>
       </div>
