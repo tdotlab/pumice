@@ -97,6 +97,8 @@ test('all vault commands pass Tauri argument envelopes and preserve backend resu
     { ok: true, note: { path: 'a.md', name: 'a.md', content: 'text', version: 'v1', size: 4, mtimeMs: 1 } },
     { ok: true, note: null },
     { ok: false, error: { code: 'CONFLICT', message: 'changed', reason: 'modified' } },
+    { ok: true, note: { path: 'new.md', name: 'new.md', version: 'v2', size: 0, mtimeMs: 2 } },
+    { ok: true, note: { path: 'renamed.md', name: 'renamed.md', version: 'v2', size: 0, mtimeMs: 3 } },
   ];
   const bridge = createBridge(async (command, args) => { calls.push([command, args]); return responses[calls.length - 1]; });
   assert.equal(await bridge.openVault(), responses[0]);
@@ -104,8 +106,12 @@ test('all vault commands pass Tauri argument envelopes and preserve backend resu
   assert.equal(await bridge.readNote('a.md'), responses[2]);
   assert.equal(await bridge.statNote('a.md'), responses[3]);
   assert.equal(await bridge.writeNote('a.md', 'draft', 'v1'), responses[4]);
+  assert.equal(await bridge.createNote('new.md', ''), responses[5]);
+  assert.equal(await bridge.renameNote('new.md', 'renamed.md'), responses[6]);
   assert.deepEqual(calls, [
     ['vault_open', undefined], ['vault_list', undefined], ['vault_read', { path: 'a.md' }],
     ['vault_stat', { path: 'a.md' }], ['vault_write', { path: 'a.md', content: 'draft', expectedVersion: 'v1' }],
+    ['vault_create', { path: 'new.md', content: '' }],
+    ['vault_rename', { from: 'new.md', to: 'renamed.md' }],
   ]);
 });

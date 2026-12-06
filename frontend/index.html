@@ -24,9 +24,14 @@
           <div class="sidebar-header">
             <p class="eyebrow">Vault</p>
             <h1 class="vault-title" data-testid="vault-title" tabindex="0">No vault open</h1>
-            <button class="button button-primary" type="button" data-testid="open-vault-button">
-              Open vault…
-            </button>
+            <div class="sidebar-actions">
+              <button class="button button-primary" type="button" data-testid="open-vault-button">
+                Open vault…
+              </button>
+              <button class="button button-quiet" type="button" data-testid="new-note-button" disabled>
+                New note
+              </button>
+            </div>
           </div>
 
           <nav class="file-list" data-testid="file-list" aria-label="Vault files" hidden>
@@ -47,6 +52,9 @@
             </div>
             <div class="editor-actions">
               <span class="note-dirty" data-testid="note-dirty" hidden>Unsaved</span>
+              <button class="button button-quiet" type="button" data-testid="rename-note-button" disabled>
+                Rename
+              </button>
               <button class="button button-quiet" type="button" data-testid="reload-note-button" disabled>
                 Reload
               </button>
@@ -104,6 +112,40 @@
         <span class="status-meta" data-testid="status-meta">Markdown</span>
       </footer>
     </div>
+
+    <dialog
+      class="note-path-dialog"
+      data-testid="note-path-dialog"
+      aria-labelledby="note-path-title"
+      aria-describedby="note-path-help"
+    >
+      <form class="note-path-form" data-testid="note-path-form" method="dialog" novalidate>
+        <h2 class="note-path-title" id="note-path-title" data-testid="note-path-title">New note</h2>
+        <label class="note-path-label" for="note-path-input">Vault-relative path</label>
+        <input
+          class="note-path-input"
+          id="note-path-input"
+          data-testid="note-path-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <p class="note-path-help" id="note-path-help" data-testid="note-path-help">
+          Use / to put the note in a subfolder, for example daily/2026-12-05.md.
+          Markdown extensions only: md, markdown, mdown, mkd. Pumice does not
+          create folders yet, so the folder must already exist.
+        </p>
+        <p class="note-path-error" data-testid="note-path-error" role="alert" hidden></p>
+        <div class="note-path-actions">
+          <button class="button button-quiet" type="button" data-testid="note-path-cancel">
+            Cancel
+          </button>
+          <button class="button button-primary" type="submit" data-testid="note-path-submit">
+            Create
+          </button>
+        </div>
+      </form>
+    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

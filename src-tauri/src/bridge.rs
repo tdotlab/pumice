@@ -59,3 +59,15 @@ pub fn vault_write(
 ) -> Value {
     session.write(&path, &content, expected_version)
 }
+
+#[tauri::command]
+pub fn vault_create(session: State<'_, Session>, path: String, content: String) -> Value {
+    session.create(&path, &content)
+}
+
+// `from`/`to` are vault-relative note paths; the core rejects traversal,
+// absolute paths, symlinks and existing targets.
+#[tauri::command]
+pub fn vault_rename(session: State<'_, Session>, from: String, to: String) -> Value {
+    session.rename(&from, &to)
+}
