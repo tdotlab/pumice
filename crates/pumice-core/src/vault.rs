@@ -1,0 +1,369 @@
+//! Opening a vault, path resolution, listing, and shared filesystem helpers.
+
+use crate::error::{error, ioe, VaultError};
+use crate::model::{ListEntry, ListOptions};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+/// An opened Markdown vault.
+///
+/// The vault root is canonicalized on open, so every containment check
+/// (`starts_with(&self.root)`) compares against a real path. The public `root`
+/// field is preserved for compatibility with the Tauri bridge.
+#[derive(Debug)]
+pub struct Vault {
+    pub root: PathBuf,
+    pub(crate) extensions: Vec<String>,
+}
+
+impl Vault {
+    /// Opens a vault with a custom set of Markdown extensions.
+    ///
+    /// Extensions are trimmed, lowercased, and may be given with or without a
+    /// leading dot. An empty list or a blank extension is `INVALID_OPTIONS`.
+    pub fn open_with_extensions(
+        path: impl AsRef<Path>,
+        extensions: Vec<String>,
+    ) -> Result<Self, VaultError> {
+        let mut vault = Self::open(path)?;
+        if extensions.is_empty() || extensions.iter().any(|e| e.trim().is_empty()) {
+            return Err(error("INVALID_OPTIONS", None));
+        }
+        vault.extensions = extensions
+            .into_iter()
+            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+            .collect();
+        Ok(vault)
+    }
+
+    /// Opens an existing directory as a vault.
+    ///
+    /// The path is canonicalized; a missing path is `ENOENT`, a non-directory
+    /// is `ENOTDIR`. Default extensions are `md`, `markdown`, `mdown`, `mkd`
+    /// (case-insensitive).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+            return Err(error("INVALID_PATH", None));
+        }
+        let root = fs::canonicalize(path).map_err(|e| ioe(e, None))?;
+        if !root.is_dir() {
+            return Err(error("ENOTDIR", None));
+        }
+        Ok(Self {
+            root,
+            extensions: vec!["md".into(), "markdown".into(), "mdown".into(), "mkd".into()],
+        })
+    }
+
+    /// Resolves a note path to a filesystem path plus its normalized API path.
+    ///
+    /// `.` and `..` are normalized (a leading `..` is `SECURITY`), absolute
+    /// paths and NUL bytes are `INVALID_PATH`, and non-Markdown extensions are
+    /// `NOT_MARKDOWN`. This intentionally does not canonicalize symlinks: the
+    /// callers additionally check the parent directory and the target itself.
+    pub(crate) fn resolve(&self, path: &str) -> Result<(PathBuf, String), VaultError> {
+        if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
+            return Err(error("INVALID_PATH", Some(path)));
+        }
+        let mut relative = PathBuf::new();
+        for c in Path::new(path).components() {
+            match c {
+                Component::Normal(v) => relative.push(v),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !relative.pop() {
+                        return Err(error("SECURITY", Some(path)));
+                    }
+                }
+                _ => return Err(error("INVALID_PATH", Some(path))),
+            }
+        }
+        if relative.as_os_str().is_empty() {
+            return Err(error("SECURITY", Some(path)));
+        }
+        let api = to_api_path(&relative);
+        if !self.is_markdown_extension(relative.extension()) {
+            return Err(error("NOT_MARKDOWN", Some(&api)));
+        }
+        Ok((self.root.join(relative), api))
+    }
+
+    /// Returns true when `extension` is one of the configured Markdown suffixes.
+    pub(crate) fn is_markdown_extension(&self, extension: Option<&OsStr>) -> bool {
+        extension
+            .and_then(OsStr::to_str)
+            .map(|e| self.extensions.contains(&e.to_lowercase()))
+            .unwrap_or(false)
+    }
+
+    /// Reads a target after validating that it is a regular, non-symlink file
+    /// inside the vault. Used by read/write/rename and by listing.
+    pub(crate) fn existing(
+        &self,
+        target: &Path,
+        api: &str,
+    ) -> Result<(Vec<u8>, fs::Metadata), VaultError> {
+        let meta = fs::symlink_metadata(target).map_err(|e| ioe(e, Some(api)))?;
+        if meta.file_type().is_symlink() {
+            return Err(error("SECURITY", Some(api)));
+        }
+        if meta.is_dir() {
+            return Err(error("EISDIR", Some(api)));
+        }
+        if !meta.is_file() {
+            return Err(error("INVALID_TARGET", Some(api)));
+        }
+        let real = fs::canonicalize(target).map_err(|e| ioe(e, Some(api)))?;
+        if !real.starts_with(&self.root) || real == self.root {
+            return Err(error("SECURITY", Some(api)));
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(target).map_err(|e| ioe(e, Some(api)))?;
+        let meta = f.metadata().map_err(|e| ioe(e, Some(api)))?;
+        if !meta.is_file() {
+            return Err(error("INVALID_TARGET", Some(api)));
+        }
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).map_err(|e| ioe(e, Some(api)))?;
+        Ok((bytes, meta))
+    }
+
+    /// Validates that `parent` exists, is real, and is inside the vault.
+    ///
+    /// Returns the canonicalized parent. A symlinked parent that escapes the
+    /// vault root is `SECURITY`.
+    pub(crate) fn checked_parent(&self, parent: &Path, api: &str) -> Result<PathBuf, VaultError> {
+        let real = fs::canonicalize(parent).map_err(|e| ioe(e, Some(api)))?;
+        if !real.starts_with(&self.root) {
+            return Err(error("SECURITY", Some(api)));
+        }
+        Ok(real)
+    }
+
+    /// Creates a temporary file next to the target, with the requested mode.
+    pub(crate) fn build_temp(
+        &self,
+        parent: &Path,
+        api: &str,
+        mode: u32,
+    ) -> Result<tempfile::NamedTempFile, VaultError> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".pumice-").suffix(".tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        builder.tempfile_in(parent).map_err(|e| ioe(e, Some(api)))
+    }
+
+    /// Builds a [`crate::WriteResult`] from freshly written content.
+    pub(crate) fn write_result(
+        &self,
+        target: &Path,
+        api: String,
+        content: &[u8],
+    ) -> Result<crate::WriteResult, VaultError> {
+        let meta = fs::metadata(target).map_err(|e| ioe(e, Some(&api)))?;
+        Ok(crate::WriteResult {
+            relative_path: api,
+            version: hash(content),
+            size: content.len() as u64,
+            mtime_ms: mtime(&meta),
+        })
+    }
+
+    /// Lists Markdown notes under the vault root, sorted by path.
+    ///
+    /// Hidden entries (leading `.`) are skipped unless requested, symlinks are
+    /// never followed, and a non-UTF-8 filename aborts the listing with
+    /// `INVALID_PATH` rather than returning a lossy alias.
+    pub fn list(&self, options: ListOptions) -> Result<Vec<ListEntry>, VaultError> {
+        let mut entries = Vec::new();
+        self.walk(&self.root, "", &options, &mut entries, true)?;
+        entries.sort_by(|a, b| {
+            a.relative_path
+                .encode_utf16()
+                .cmp(b.relative_path.encode_utf16())
+        });
+        Ok(entries)
+    }
+
+    fn walk(
+        &self,
+        dir: &Path,
+        base: &str,
+        options: &ListOptions,
+        out: &mut Vec<ListEntry>,
+        root: bool,
+    ) -> Result<(), VaultError> {
+        let read = match fs::read_dir(dir) {
+            Ok(v) => v,
+            Err(e) => return if root { Err(ioe(e, None)) } else { Ok(()) },
+        };
+        for entry in read {
+            let entry = entry.map_err(|e| ioe(e, None))?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                let mut e = error("INVALID_PATH", None);
+                e.message = "Vault contains a filename that cannot be represented as UTF-8; listing refused to prevent opening the wrong file".into();
+                e
+            })?;
+            if !options.include_hidden && name.starts_with('.') {
+                continue;
+            }
+            let rel = if base.is_empty() {
+                name.clone()
+            } else {
+                format!("{base}/{name}")
+            };
+            let target = entry.path();
+            let meta = match fs::symlink_metadata(&target) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ioe(e, Some(&rel))),
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if options.recursive {
+                    self.walk(&target, &rel, options, out, false)?;
+                }
+                continue;
+            }
+            if !meta.is_file() || !self.is_markdown_extension(target.extension()) {
+                continue;
+            }
+            let utf8 = match self.existing(&target, &rel) {
+                Ok((bytes, _)) => Some(std::str::from_utf8(&bytes).is_ok()),
+                Err(e) if e.code == "SECURITY" || e.code == "ENOENT" => continue,
+                Err(_) => None,
+            };
+            out.push(ListEntry {
+                relative_path: rel,
+                size: meta.len(),
+                mtime_ms: mtime(&meta),
+                utf8,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Renders a relative path with `/` separators for the public API.
+pub(crate) fn to_api_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Rejects any `..` component outright.
+///
+/// Unlike `resolve`, destructive and creation APIs never normalize `..`: a
+/// caller passing `sub/../note.md` gets `SECURITY` so the operation cannot
+/// surprise the user by touching a different path than the one displayed.
+pub(crate) fn reject_parent_components(path: &str) -> Result<(), VaultError> {
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(error("SECURITY", Some(path)));
+    }
+    Ok(())
+}
+
+/// Classifies an occupied creation target for a precise error code.
+pub(crate) fn occupied_error(meta: &fs::Metadata, api: &str) -> VaultError {
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        error("SECURITY", Some(api))
+    } else if meta.is_dir() {
+        error("EISDIR", Some(api))
+    } else if meta.is_file() {
+        error("EEXIST", Some(api))
+    } else {
+        error("INVALID_TARGET", Some(api))
+    }
+}
+
+/// Best-effort directory fsync after a rename/create/delete durability point.
+pub(crate) fn fsync_dir(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Atomic no-clobber rename.
+///
+/// On Linux this is `renameat2(RENAME_NOREPLACE)`; on filesystems that do not
+/// support the flag (ENOSYS/EINVAL) it falls back to the documented
+/// check-then-rename race instead of failing outright.
+#[cfg(target_os = "linux")]
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+        return check_then_rename(from, to);
+    }
+    Err(err)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    check_then_rename(from, to)
+}
+
+fn check_then_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
+/// Converts file metadata into milliseconds since the Unix epoch.
+pub(crate) fn mtime(meta: &fs::Metadata) -> f64 {
+    meta.modified()
+        .ok()
+        .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+        .map(|v| v.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+/// Hex SHA-256 of the raw bytes; the note version reported to the UI.
+pub(crate) fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
