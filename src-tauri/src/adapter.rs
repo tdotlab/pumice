@@ -1,4 +1,4 @@
-use pumice_core::{Vault, VaultError, WriteOptions};
+use pumice_core::{SearchQuery, Vault, VaultError, WriteOptions};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -115,6 +115,53 @@ impl Session {
             }
         })
     }
+
+    /// Literal search across the vault.
+    ///
+    /// The query is the core `SearchQuery` shape (camelCase on the wire), so
+    /// the UI sends `{ text, caseSensitive, maxResults }`. A non-object or
+    /// wrongly typed query is `INVALID_OPTIONS`; an empty/whitespace `text` is
+    /// rejected by the core with the same code.
+    pub fn search(&self, query: Value) -> Value {
+        let query: SearchQuery = match serde_json::from_value(query) {
+            Ok(query) => query,
+            Err(_) => {
+                return error(
+                    "INVALID_OPTIONS",
+                    "search query must be an object with a text field",
+                    None,
+                )
+            }
+        };
+        self.with_vault(|v| match v.search(&query) {
+            Ok(matches) => json!({"ok":true,"matches":matches}),
+            Err(e) => fail(e),
+        })
+    }
+
+    /// Links written in `path`, in document order.
+    pub fn links(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.outgoing_links(path) {
+            Ok(links) => json!({"ok":true,"links":links}),
+            Err(e) => fail(e),
+        })
+    }
+
+    /// Notes that link to `path` (exact normalized targets only).
+    pub fn backlinks(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.backlinks(path) {
+            Ok(backlinks) => json!({"ok":true,"backlinks":backlinks}),
+            Err(e) => fail(e),
+        })
+    }
+
+    /// Parsed frontmatter of `path`; tags are included in the payload.
+    pub fn frontmatter(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.frontmatter(path) {
+            Ok(frontmatter) => json!({"ok":true,"frontmatter":frontmatter}),
+            Err(e) => fail(e),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +203,89 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
             "draft"
+        );
+    }
+
+    #[test]
+    fn search_links_and_frontmatter_commands_return_structured_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::write(
+            dir.path().join("notes/a.md"),
+            "---\ntitle: Alpha\ntags: [One, two words]\n---\nSee [[notes/b]] and [B](notes/b.md).\nBeta line\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("notes/b.md"), "# Bee\nbeta again\n").unwrap();
+        let session = Session::default();
+        assert_eq!(
+            session.search(json!({"text": "beta"}))["error"]["code"],
+            "NO_VAULT"
+        );
+        assert_eq!(session.open(dir.path())["ok"], true);
+
+        let found = session.search(json!({"text": "beta", "maxResults": 1}));
+        assert_eq!(found["ok"], true);
+        assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(found["matches"][0]["relativePath"], "notes/a.md");
+        assert_eq!(found["matches"][0]["lineNumber"], 6);
+        assert_eq!(found["matches"][0]["start"], 0);
+        assert_eq!(found["matches"][0]["end"], 4);
+        // Case-aware: "BETA" matches both notes only when case is ignored.
+        assert_eq!(
+            session.search(json!({"text": "BETA"}))["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            session.search(json!({"text": "BETA", "caseSensitive": true}))["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            session.search(json!({"text": "   "}))["error"]["code"],
+            "INVALID_OPTIONS"
+        );
+        assert_eq!(
+            session.search(json!("beta"))["error"]["code"],
+            "INVALID_OPTIONS"
+        );
+
+        let links = session.links("notes/a.md");
+        assert_eq!(links["ok"], true);
+        assert_eq!(links["links"].as_array().unwrap().len(), 2);
+        assert_eq!(links["links"][0]["target"], "notes/b");
+        assert_eq!(links["links"][1]["kind"], "markdown");
+        assert_eq!(session.links("notes/missing.md")["error"]["code"], "ENOENT");
+
+        let backlinks = session.backlinks("notes/b.md");
+        assert_eq!(backlinks["ok"], true);
+        assert_eq!(backlinks["backlinks"].as_array().unwrap().len(), 2);
+        assert_eq!(backlinks["backlinks"][0]["relativePath"], "notes/a.md");
+
+        let frontmatter = session.frontmatter("notes/a.md");
+        assert_eq!(frontmatter["ok"], true);
+        assert_eq!(frontmatter["frontmatter"]["present"], true);
+        assert_eq!(frontmatter["frontmatter"]["properties"][0]["key"], "title");
+        assert_eq!(
+            frontmatter["frontmatter"]["properties"][0]["value"],
+            "Alpha"
+        );
+        assert_eq!(
+            frontmatter["frontmatter"]["tags"],
+            json!(["one", "two-words"])
+        );
+        // A note without frontmatter is an empty, valid payload.
+        assert_eq!(
+            session.frontmatter("notes/b.md")["frontmatter"]["present"],
+            false
+        );
+        assert_eq!(
+            session.frontmatter("notes/b.md")["frontmatter"]["properties"],
+            json!([])
         );
     }
 }

@@ -24,6 +24,10 @@ fn main() {
             bridge::vault_read,
             bridge::vault_stat,
             bridge::vault_write,
+            bridge::vault_search,
+            bridge::vault_links,
+            bridge::vault_backlinks,
+            bridge::vault_frontmatter,
             bridge::set_dirty,
         ])
         .run(tauri::generate_context!())

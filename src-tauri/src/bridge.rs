@@ -59,3 +59,25 @@ pub fn vault_write(
 ) -> Value {
     session.write(&path, &content, expected_version)
 }
+
+// Search query is a Value so a malformed payload becomes a structured
+// INVALID_OPTIONS envelope instead of an IPC deserialization failure.
+#[tauri::command]
+pub fn vault_search(session: State<'_, Session>, query: Value) -> Value {
+    session.search(query)
+}
+
+#[tauri::command]
+pub fn vault_links(session: State<'_, Session>, path: String) -> Value {
+    session.links(&path)
+}
+
+#[tauri::command]
+pub fn vault_backlinks(session: State<'_, Session>, path: String) -> Value {
+    session.backlinks(&path)
+}
+
+#[tauri::command]
+pub fn vault_frontmatter(session: State<'_, Session>, path: String) -> Value {
+    session.frontmatter(&path)
+}

@@ -29,6 +29,30 @@
             </button>
           </div>
 
+          <form class="search" data-testid="search-form" role="search" aria-label="Search notes" hidden>
+            <label class="eyebrow" for="search-input">Search</label>
+            <div class="search-row">
+              <input
+                class="search-input"
+                id="search-input"
+                data-testid="search-input"
+                type="search"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Literal text…"
+              />
+              <button class="button button-quiet search-submit" type="submit" data-testid="search-button">
+                Find
+              </button>
+            </div>
+            <label class="search-case">
+              <input type="checkbox" data-testid="search-case" />
+              Match case
+            </label>
+            <p class="search-state" data-testid="search-state" role="status">Type to search this vault.</p>
+            <ul class="search-results" data-testid="search-results" aria-label="Search results" hidden></ul>
+          </form>
+
           <nav class="file-list" data-testid="file-list" aria-label="Vault files" hidden>
             <p class="empty-note" data-testid="file-list-empty">
               Open a vault to see its Markdown files.
@@ -109,6 +133,29 @@
               tabindex="0"
               hidden
             ></article>
+          </section>
+
+          <section class="note-context" data-testid="note-context" aria-label="Note details" hidden>
+            <div class="note-context-panel" data-testid="frontmatter-panel">
+              <h2 class="note-context-title">Properties</h2>
+              <p class="note-context-empty" data-testid="frontmatter-empty">No frontmatter.</p>
+              <p class="note-context-warning" data-testid="frontmatter-warning" role="status" hidden></p>
+              <p class="note-context-error" data-testid="frontmatter-error" role="status" hidden></p>
+              <dl class="frontmatter-list" data-testid="frontmatter-list"></dl>
+              <ul class="tag-list" data-testid="tag-list" aria-label="Tags"></ul>
+            </div>
+            <div class="note-context-panel" data-testid="links-panel">
+              <h2 class="note-context-title">Links</h2>
+              <p class="note-context-empty" data-testid="links-empty">No outgoing links.</p>
+              <p class="note-context-error" data-testid="links-error" role="status" hidden></p>
+              <ul class="link-list" data-testid="link-list" aria-label="Outgoing links"></ul>
+            </div>
+            <div class="note-context-panel" data-testid="backlinks-panel">
+              <h2 class="note-context-title">Backlinks</h2>
+              <p class="note-context-empty" data-testid="backlinks-empty">No notes link here.</p>
+              <p class="note-context-error" data-testid="backlinks-error" role="status" hidden></p>
+              <ul class="link-list" data-testid="backlink-list" aria-label="Backlinks"></ul>
+            </div>
           </section>
         </main>
       </div>
