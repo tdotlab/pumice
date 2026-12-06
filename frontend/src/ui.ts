@@ -88,9 +88,10 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
     elements.fileItems.replaceChildren();
   }
 
-  function renderFiles(files) {
+  function renderFiles(files, extraFolders = []) {
     clearFiles();
-    if (files.length === 0) {
+    const knownFolders = extraFolders.filter(path => typeof path === 'string' && path !== '');
+    if (files.length === 0 && knownFolders.length === 0) {
       elements.fileListEmpty.textContent = EMPTY_VAULT_NOTE;
       elements.fileListEmpty.hidden = false;
       return;
@@ -99,40 +100,52 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
     elements.fileListEmpty.hidden = true;
     const fragment = document.createDocumentFragment();
     const folders = new Map();
+
+    /**
+     * Return the `<ul>` that holds the children of `folderPath`, creating the
+     * folder rows (and any missing ancestors) on the way. The root is the list
+     * fragment itself.
+     */
+    function childrenOf(folderPath) {
+      if (folderPath === '') return fragment;
+      const existing = folders.get(folderPath);
+      if (existing) return existing;
+      const parts = folderPath.split('/');
+      const last = parts.pop();
+      const parent = childrenOf(parts.join('/'));
+      const folder = document.createElement('li');
+      folder.className = 'folder-item';
+      folder.dataset.path = folderPath;
+      folder.dataset.kind = 'folder';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'folder-toggle';
+      toggle.dataset.path = folderPath;
+      toggle.textContent = displayName(last);
+      toggle.title = toggle.textContent;
+      toggle.setAttribute('aria-expanded', 'true');
+      const children = document.createElement('ul');
+      children.className = 'folder-children';
+      toggle.addEventListener('click', () => {
+        children.hidden = !children.hidden;
+        toggle.setAttribute('aria-expanded', String(!children.hidden));
+      });
+      folder.append(toggle, children);
+      parent.append(folder);
+      folders.set(folderPath, children);
+      return children;
+    }
+
     for (const file of files) {
       const path = typeof file?.path === 'string' ? file.path : '';
       const parts = path.split('/');
       parts.pop();
-      let parent = fragment;
-      let folderPath = '';
-      for (const part of parts) {
-        folderPath = folderPath ? `${folderPath}/${part}` : part;
-        let children = folders.get(folderPath);
-        if (!children) {
-          const folder = document.createElement('li');
-          folder.className = 'folder-item';
-          const toggle = document.createElement('button');
-          toggle.type = 'button';
-          toggle.className = 'folder-toggle';
-          toggle.dataset.path = folderPath;
-          toggle.textContent = displayName(part);
-          toggle.title = toggle.textContent;
-          toggle.setAttribute('aria-expanded', 'true');
-          children = document.createElement('ul');
-          children.className = 'folder-children';
-          toggle.addEventListener('click', () => {
-            children.hidden = !children.hidden;
-            toggle.setAttribute('aria-expanded', String(!children.hidden));
-          });
-          folder.append(toggle, children);
-          parent.append(folder);
-          folders.set(folderPath, children);
-        }
-        parent = children;
-      }
+      const parent = childrenOf(parts.join('/'));
+
       const item = document.createElement('li');
       item.className = 'file-item';
       item.dataset.path = path;
+      item.dataset.kind = 'note';
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
 
@@ -160,6 +173,15 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
 
       parent.append(item);
     }
+
+    // Folders without notes only exist in this list when a caller (the vault
+    // controller) reports them; they are still rendered so create/rename are
+    // visible. Parents are guaranteed to exist before their children.
+    const ordered = [...new Set(knownFolders)].sort(
+      (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
+    );
+    for (const folderPath of ordered) childrenOf(folderPath);
+
     elements.fileItems.append(fragment);
   }
 
@@ -180,10 +202,13 @@ export function createShellView({ document, onOpenVault = () => {} }: { document
 
     const name = typeof vault.name === 'string' && vault.name !== '' ? displayName(vault.name) : 'Untitled vault';
     const files = Array.isArray(vault.files) ? vault.files.filter(Boolean) : [];
+    // Session-known folders (created or renamed while this vault is open) are
+    // reported by the controller; the core listing itself is note-only.
+    const folders = Array.isArray(vault.folders) ? vault.folders.filter(Boolean) : [];
 
     elements.vaultTitle.textContent = name;
     elements.fileList.hidden = false;
-    renderFiles(files);
+    renderFiles(files, folders);
 
     const count = files.length === 1 ? '1 note' : `${files.length} notes`;
     setStatus(`${name} · ${count}`);

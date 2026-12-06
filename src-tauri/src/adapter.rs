@@ -29,6 +29,29 @@ fn object<T: Serialize>(item: T) -> Value {
     }
     value
 }
+/// Folder envelopes carry the normalized vault-relative path and its last
+/// component, so the UI never has to re-derive either from user input.
+fn folder(entry: pumice_core::FolderEntry) -> Value {
+    let name = entry
+        .relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    json!({"path": entry.relative_path, "name": name})
+}
+/// Reject paths the core cannot represent before touching the filesystem, so
+/// every lifecycle command returns the same structured envelope for them.
+fn path_rejection(path: &str) -> Option<Value> {
+    if path.is_empty() || path.contains('\0') {
+        return Some(error(
+            "INVALID_PATH",
+            "Path must be a non-empty vault-relative path",
+            Some(path),
+        ));
+    }
+    None
+}
 impl Session {
     fn with_vault<F: FnOnce(&Vault) -> Value>(&self, f: F) -> Value {
         match self.0.lock() {
@@ -124,6 +147,57 @@ impl Session {
     pub fn rename(&self, from: &str, to: &str) -> Value {
         self.with_vault(|v| match v.rename_note(from, to) {
             Ok(note) => json!({"ok":true,"note":object(note)}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn move_note(&self, from: &str, to: &str) -> Value {
+        if let Some(rejection) = path_rejection(from) {
+            return rejection;
+        }
+        if let Some(rejection) = path_rejection(to) {
+            return rejection;
+        }
+        self.with_vault(|v| match v.move_note(from, to) {
+            Ok(note) => json!({"ok":true,"note":object(note)}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn delete_note(&self, path: &str) -> Value {
+        if let Some(rejection) = path_rejection(path) {
+            return rejection;
+        }
+        self.with_vault(|v| match v.delete_note(path) {
+            Ok(()) => json!({"ok":true,"deleted":true}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn create_folder(&self, path: &str) -> Value {
+        if let Some(rejection) = path_rejection(path) {
+            return rejection;
+        }
+        self.with_vault(|v| match v.create_folder(path) {
+            Ok(entry) => json!({"ok":true,"folder":folder(entry)}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn rename_folder(&self, from: &str, to: &str) -> Value {
+        if let Some(rejection) = path_rejection(from) {
+            return rejection;
+        }
+        if let Some(rejection) = path_rejection(to) {
+            return rejection;
+        }
+        self.with_vault(|v| match v.rename_folder(from, to) {
+            Ok(entry) => json!({"ok":true,"folder":folder(entry)}),
+            Err(e) => fail(e),
+        })
+    }
+    pub fn delete_folder(&self, path: &str, recursive: bool) -> Value {
+        if let Some(rejection) = path_rejection(path) {
+            return rejection;
+        }
+        self.with_vault(|v| match v.delete_folder(path, recursive) {
+            Ok(()) => json!({"ok":true,"deleted":true,"recursive":recursive}),
             Err(e) => fail(e),
         })
     }
@@ -255,5 +329,167 @@ mod tests {
             session.rename("../escape.md", "moved/x.md")["error"]["code"],
             "SECURITY"
         );
+    }
+
+    #[test]
+    fn session_contract_creates_renames_and_deletes_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/a.md"), "a").unwrap();
+        let session = Session::default();
+        assert_eq!(session.create_folder("x")["error"]["code"], "NO_VAULT");
+        assert_eq!(session.open(dir.path())["ok"], true);
+
+        let created = session.create_folder("notes/archive");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["folder"]["path"], "notes/archive");
+        assert_eq!(created["folder"]["name"], "archive");
+        assert!(dir.path().join("notes/archive").is_dir());
+
+        assert_eq!(
+            session.create_folder("notes/archive")["error"]["code"],
+            "EEXIST"
+        );
+        assert_eq!(
+            session.create_folder("notes/archive")["error"]["path"],
+            "notes/archive"
+        );
+        // A missing parent is reported honestly; folders are never invented.
+        assert_eq!(
+            session.create_folder("missing/child")["error"]["code"],
+            "ENOENT"
+        );
+        assert!(!dir.path().join("missing").exists());
+        assert_eq!(
+            session.create_folder("../outside")["error"]["code"],
+            "SECURITY"
+        );
+        assert_eq!(session.create_folder(".")["error"]["code"], "SECURITY");
+        assert_eq!(session.create_folder("")["error"]["code"], "INVALID_PATH");
+
+        let renamed = session.rename_folder("notes/archive", "notes/kept");
+        assert_eq!(renamed["ok"], true);
+        assert_eq!(renamed["folder"]["path"], "notes/kept");
+        assert!(!dir.path().join("notes/archive").exists());
+        assert!(dir.path().join("notes/kept").is_dir());
+        // No-clobber: a failed rename leaves both folders as they were.
+        assert_eq!(
+            session.rename_folder("notes/kept", "notes")["error"]["code"],
+            "EEXIST"
+        );
+        assert!(dir.path().join("notes/kept").is_dir());
+        assert!(dir.path().join("notes/a.md").exists());
+
+        std::fs::write(dir.path().join("notes/kept/b.md"), "b").unwrap();
+        std::fs::create_dir(dir.path().join("notes/kept/deep")).unwrap();
+        std::fs::write(dir.path().join("notes/kept/deep/c.md"), "c").unwrap();
+        let refused = session.delete_folder("notes/kept", false);
+        assert_eq!(refused["error"]["code"], "ENOTEMPTY");
+        assert_eq!(refused["error"]["path"], "notes/kept");
+        assert!(dir.path().join("notes/kept/deep/c.md").exists());
+
+        std::fs::create_dir(dir.path().join("notes/empty")).unwrap();
+        assert_eq!(session.delete_folder("notes/empty", false)["ok"], true);
+        assert!(!dir.path().join("notes/empty").exists());
+
+        let removed = session.delete_folder("notes/kept", true);
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["recursive"], true);
+        assert!(!dir.path().join("notes/kept").exists());
+        assert!(dir.path().join("notes/a.md").exists());
+
+        assert_eq!(session.delete_folder(".", true)["error"]["code"], "SECURITY");
+        assert_eq!(session.delete_folder("")["error"]["code"], "INVALID_PATH");
+        assert_eq!(
+            session.delete_folder("missing", true)["error"]["code"],
+            "ENOENT"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir(outside.path().join("secret")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join("link"))
+                .unwrap();
+            // A symlinked directory is refused instead of being followed.
+            assert_eq!(
+                session.delete_folder("link", true)["error"]["code"],
+                "SECURITY"
+            );
+            assert!(outside.path().join("secret").is_dir());
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+            assert_eq!(session.create_folder("escape/new")["error"]["code"], "SECURITY");
+        }
+    }
+
+    #[test]
+    fn session_contract_deletes_and_moves_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        std::fs::write(dir.path().join("a/one.md"), "one").unwrap();
+        std::fs::write(dir.path().join("a/two.md"), "two").unwrap();
+        let session = Session::default();
+        assert_eq!(session.delete_note("a/one.md")["error"]["code"], "NO_VAULT");
+        assert_eq!(session.move_note("a/one.md", "b/x.md")["error"]["code"], "NO_VAULT");
+        assert_eq!(session.open(dir.path())["ok"], true);
+
+        let moved = session.move_note("a/one.md", "b/moved.md");
+        assert_eq!(moved["ok"], true);
+        assert_eq!(moved["note"]["path"], "b/moved.md");
+        assert_eq!(moved["note"]["name"], "moved.md");
+        assert_eq!(moved["note"]["size"], 3);
+        assert!(!dir.path().join("a/one.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b/moved.md")).unwrap(),
+            "one"
+        );
+        // Moving never clobbers an existing note and never creates folders.
+        assert_eq!(
+            session.move_note("b/moved.md", "a/two.md")["error"]["code"],
+            "EEXIST"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a/two.md")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            session.move_note("b/moved.md", "missing/moved.md")["error"]["code"],
+            "ENOENT"
+        );
+        assert!(!dir.path().join("missing").exists());
+        assert_eq!(
+            session.move_note("b/moved.md", "../escape.md")["error"]["code"],
+            "SECURITY"
+        );
+        assert_eq!(
+            session.move_note("", "b/x.md")["error"]["code"],
+            "INVALID_PATH"
+        );
+
+        let deleted = session.delete_note("a/two.md");
+        assert_eq!(deleted["ok"], true);
+        assert_eq!(deleted["deleted"], true);
+        assert!(!dir.path().join("a/two.md").exists());
+        assert_eq!(session.delete_note("a/two.md")["error"]["code"], "ENOENT");
+        // Folders are not notes, and traversal outside the vault is refused.
+        assert_eq!(session.delete_note("b")["error"]["code"], "EISDIR");
+        assert_eq!(
+            session.delete_note("../escape.md")["error"]["code"],
+            "SECURITY"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("keep.md"), "keep").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+            assert_eq!(
+                session.delete_note("escape/keep.md")["error"]["code"],
+                "SECURITY"
+            );
+            assert!(outside.path().join("keep.md").exists());
+            assert!(dir.path().join("b/moved.md").exists());
+        }
     }
 }

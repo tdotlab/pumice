@@ -26,6 +26,11 @@ fn main() {
             bridge::vault_write,
             bridge::vault_create,
             bridge::vault_rename,
+            bridge::vault_move_note,
+            bridge::vault_delete_note,
+            bridge::vault_create_folder,
+            bridge::vault_rename_folder,
+            bridge::vault_delete_folder,
             bridge::set_dirty,
         ])
         .run(tauri::generate_context!())

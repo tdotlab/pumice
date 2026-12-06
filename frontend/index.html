@@ -31,6 +31,9 @@
               <button class="button button-quiet" type="button" data-testid="new-note-button" disabled>
                 New note
               </button>
+              <button class="button button-quiet" type="button" data-testid="new-folder-button" disabled>
+                New folder
+              </button>
             </div>
           </div>
 
@@ -43,6 +46,16 @@
 
           <p class="sidebar-footnote">Local files only. Nothing leaves this machine.</p>
         </aside>
+
+        <!-- Right-click or Shift+F10 on a vault row opens this menu. Entries are
+             built by the vault controller; nothing here is demo data. -->
+        <div
+          class="file-menu"
+          data-testid="file-menu"
+          role="menu"
+          aria-label="Vault actions"
+          hidden
+        ></div>
 
         <main class="editor" data-testid="editor" aria-label="Editor">
           <div class="editor-toolbar">
@@ -65,6 +78,12 @@
               <span class="note-dirty" data-testid="note-dirty" hidden>Unsaved</span>
               <button class="button button-quiet" type="button" data-testid="rename-note-button" disabled>
                 Rename
+              </button>
+              <button class="button button-quiet" type="button" data-testid="move-note-button" disabled>
+                Move
+              </button>
+              <button class="button button-quiet" type="button" data-testid="delete-note-button" disabled>
+                Delete
               </button>
               <button class="button button-quiet" type="button" data-testid="reload-note-button" disabled>
                 Reload

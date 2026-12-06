@@ -918,3 +918,40 @@ button {
   overflow: auto;
   outline: 2px solid var(--focus);
 }
+
+/* File list context menu (right-click or Shift+F10 on a row). */
+.file-menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--stone-0);
+  box-shadow: 0 14px 34px rgba(38, 35, 30, 0.18);
+}
+
+.file-menu-item {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-menu-item:hover {
+  background: var(--stone-2);
+}
+
+.file-menu-item.is-danger {
+  color: var(--error);
+}
+
+.file-menu-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
