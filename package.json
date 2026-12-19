@@ -11,5 +11,5 @@
     "test": "npm run test:frontend && npm run test:core",
     "start": "npm run build:frontend && cargo run --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol"
   },
-  "license": "UNLICENSED"
+  "license": "MIT"
 }
