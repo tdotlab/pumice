@@ -130,3 +130,20 @@ test('all vault commands pass Tauri argument envelopes and preserve backend resu
     ['vault_delete_folder', { path: 'sub2', recursive: true }],
   ]);
 });
+
+test('search, link, backlink and frontmatter commands use explicit envelopes', async () => {
+  const calls = [];
+  const bridge = createBridge(async (command, args) => { calls.push([command, args]); return { ok: true }; });
+  await bridge.searchNotes({ text: 'beta' });
+  await bridge.searchNotes({ text: 'Beta', caseSensitive: true, maxResults: 5 });
+  await bridge.noteLinks('notes/a.md');
+  await bridge.noteBacklinks('notes/a.md');
+  await bridge.noteFrontmatter('notes/a.md');
+  assert.deepEqual(calls, [
+    ['vault_search', { query: { text: 'beta', caseSensitive: false, maxResults: null } }],
+    ['vault_search', { query: { text: 'Beta', caseSensitive: true, maxResults: 5 } }],
+    ['vault_links', { path: 'notes/a.md' }],
+    ['vault_backlinks', { path: 'notes/a.md' }],
+    ['vault_frontmatter', { path: 'notes/a.md' }],
+  ]);
+});

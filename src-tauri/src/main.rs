@@ -31,6 +31,10 @@ fn main() {
             bridge::vault_create_folder,
             bridge::vault_rename_folder,
             bridge::vault_delete_folder,
+            bridge::vault_search,
+            bridge::vault_links,
+            bridge::vault_backlinks,
+            bridge::vault_frontmatter,
             bridge::set_dirty,
         ])
         .run(tauri::generate_context!())

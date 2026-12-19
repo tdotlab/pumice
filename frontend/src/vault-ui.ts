@@ -16,7 +16,7 @@
  * `window.pumice` (injected here as `api`) and to the shell view.
  */
 
-import { createMarkdownPreview } from './markdown';
+import { EXTERNAL_LINK_EVENT, WIKI_LINK_EVENT, createMarkdownPreview, schemeOf } from './markdown';
 import { displayName, displayPath } from './ui';
 
 const EMPTY_TITLE = 'Nothing open';
@@ -57,9 +57,83 @@ const PATH_DIALOGS = {
   'create-folder': { title: 'New folder', submit: 'Create folder', help: FOLDER_CREATE_HELP },
   'rename-folder': { title: 'Rename folder', submit: 'Rename folder', help: FOLDER_RENAME_HELP },
 };
+const SEARCH_DEBOUNCE_MS = 180;
+const SEARCH_SUMMARY_LIMIT = 500;
+const SEARCH_SNIPPET_BEFORE = 48;
+const SEARCH_SNIPPET_AFTER = 72;
 
 /** Editor views. `source` is the textarea, `preview` the rendered note. */
 const VIEW_MODES = ['source', 'split', 'preview'];
+
+const MARKDOWN_EXTENSIONS = ['.markdown', '.mdown', '.mkd', '.md'];
+
+/**
+ * Link targets and file paths are compared without their Markdown extension,
+ * matching the core's normalization (exact path, no aliases, no shortest-path).
+ */
+function stripMarkdownExtension(value) {
+  const text = typeof value === 'string' ? value : '';
+  const lower = text.toLowerCase();
+  for (const suffix of MARKDOWN_EXTENSIONS) {
+    if (lower.endsWith(suffix)) return text.slice(0, -suffix.length);
+  }
+  return text;
+}
+
+/** UTF-8 byte length of one code point. */
+function utf8Length(codePoint) {
+  if (codePoint < 0x80) return 1;
+  if (codePoint < 0x800) return 2;
+  if (codePoint < 0x10000) return 3;
+  return 4;
+}
+
+/**
+ * Converts a core byte offset into a JavaScript string index.
+ * Search offsets address UTF-8 bytes; textarea selections address UTF-16 code
+ * units, so a note with non-ASCII text before the match needs this mapping.
+ */
+export function byteOffsetToStringIndex(text, byteOffset) {
+  if (!Number.isFinite(byteOffset) || byteOffset <= 0) return 0;
+  const value = typeof text === 'string' ? text : '';
+  let bytes = 0;
+  let index = 0;
+  for (const character of value) {
+    if (bytes >= byteOffset) break;
+    bytes += utf8Length(character.codePointAt(0));
+    index += character.length;
+  }
+  return index;
+}
+
+/** 1-based line number to a string index at that line's start. */
+export function lineStartIndex(text, lineNumber) {
+  const value = typeof text === 'string' ? text : '';
+  const wanted = Math.max(1, Math.trunc(Number(lineNumber)) || 1);
+  let offset = 0;
+  for (let line = 1; line < wanted; line += 1) {
+    const next = value.indexOf('\n', offset);
+    if (next === -1) return value.length;
+    offset = next + 1;
+  }
+  return offset;
+}
+
+/**
+ * A `---` first line without a closing delimiter is malformed frontmatter.
+ * The core treats it as plain Markdown; the UI must say so instead of
+ * silently showing an empty properties panel.
+ */
+export function hasUnclosedFrontmatter(content) {
+  if (typeof content !== 'string' || content === '') return false;
+  const lines = content.replace(/\r\n?/g, '\n').split('\n');
+  if ((lines[0] ?? '').trim() !== '---') return false;
+  for (let index = 1; index < lines.length; index += 1) {
+    const marker = lines[index].trim();
+    if (marker === '---' || marker === '...') return false;
+  }
+  return true;
+}
 
 /**
  * Line endings a note may use. A textarea can only hold LF: the HTML value
@@ -154,6 +228,24 @@ export function createVaultController({ document, api, view, confirm = () => fal
       split: requireElement(document, 'view-split-button'),
       preview: requireElement(document, 'view-preview-button'),
     },
+    searchForm: requireElement(document, 'search-form'),
+    searchInput: requireElement(document, 'search-input'),
+    searchButton: requireElement(document, 'search-button'),
+    searchCase: requireElement(document, 'search-case'),
+    searchState: requireElement(document, 'search-state'),
+    searchResults: requireElement(document, 'search-results'),
+    noteContext: requireElement(document, 'note-context'),
+    frontmatterEmpty: requireElement(document, 'frontmatter-empty'),
+    frontmatterWarning: requireElement(document, 'frontmatter-warning'),
+    frontmatterError: requireElement(document, 'frontmatter-error'),
+    frontmatterList: requireElement(document, 'frontmatter-list'),
+    tagList: requireElement(document, 'tag-list'),
+    linksEmpty: requireElement(document, 'links-empty'),
+    linksError: requireElement(document, 'links-error'),
+    linkList: requireElement(document, 'link-list'),
+    backlinksEmpty: requireElement(document, 'backlinks-empty'),
+    backlinksError: requireElement(document, 'backlinks-error'),
+    backlinkList: requireElement(document, 'backlink-list'),
   };
 
   const state = {
@@ -166,10 +258,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     // path dialog is open; it also blocks the other navigation actions.
     pathMode: null,
     mode: 'source',
-    // Folders the user created or renamed while this vault is open. The core
-    // listing is note-only, so empty folders are only known from these
-    // operations; folder rows for them are rendered alongside note folders.
     folders: new Set<string>(),
+    searchText: '',
   };
   // Right-click/Shift+F10 menu: { kind: 'note'|'folder'|'root', path } or null.
   const menuState = { target: null, opener: null };
@@ -178,6 +268,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
   let confirming = false;
   let submittingPath = false;
   let readSequence = 0;
+  let searchSequence = 0;
+  let contextSequence = 0;
+  let searchTimer = null;
 
   // The preview never navigates and never touches the filesystem: wiki-link and
   // external-link clicks are announced as `pumice:open-note` /
@@ -228,6 +321,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.pathSubmit.disabled = submittingPath;
     const noNote = destroyed || !state.note;
     for (const button of Object.values(elements.modeButtons)) button.disabled = noNote;
+    const noVault = destroyed || !state.vault;
+    elements.searchForm.hidden = noVault;
+    elements.searchInput.disabled = noVault;
+    elements.searchButton.disabled = noVault;
+    elements.searchCase.disabled = noVault;
   }
 
   /**
@@ -298,6 +396,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.textarea.value = '';
     updatePanes();
     preview.clear();
+    clearNoteContext();
+    clearSearchResults({ resetText: true });
     elements.documentTitle.textContent = EMPTY_TITLE;
     elements.documentTitle.removeAttribute('title');
     elements.documentTitle.removeAttribute('tabindex');
@@ -983,6 +1083,426 @@ export function createVaultController({ document, api, view, confirm = () => fal
     return undefined;
   }
 
+  // ---- literal search -------------------------------------------------------
+
+  function setSearchState(message, stateName = 'ready') {
+    elements.searchState.textContent = message;
+    elements.searchState.dataset.state = stateName;
+  }
+
+  function clearSearchResults({ resetText = false } = {}) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchSequence += 1;
+    elements.searchResults.replaceChildren();
+    elements.searchResults.hidden = true;
+    if (resetText) {
+      elements.searchInput.value = '';
+      elements.searchCase.checked = false;
+      state.searchText = '';
+    }
+    setSearchState('Type to search this vault.', 'ready');
+  }
+
+  /** A short, readable window around the match, built without HTML strings. */
+  function searchSnippet(match) {
+    const line = typeof match.line === 'string' ? match.line : '';
+    const startByte = Number(match.start);
+    const endByte = Number(match.end);
+    const startIndex = Math.min(line.length, byteOffsetToStringIndex(line, startByte));
+    const endIndex = Math.min(line.length, Math.max(startIndex, byteOffsetToStringIndex(line, endByte)));
+    const from = Math.max(0, startIndex - SEARCH_SNIPPET_BEFORE);
+    const to = Math.min(line.length, endIndex + SEARCH_SNIPPET_AFTER);
+    return {
+      prefix: `${from > 0 ? '…' : ''}${line.slice(from, startIndex)}`,
+      match: line.slice(startIndex, endIndex),
+      suffix: `${line.slice(endIndex, to)}${to < line.length ? '…' : ''}`,
+    };
+  }
+
+  function renderSearchResults(matches, text) {
+    elements.searchResults.replaceChildren();
+    if (matches.length === 0) {
+      elements.searchResults.hidden = true;
+      setSearchState(`No matches for “${text}”.`, 'empty');
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const match of matches.slice(0, SEARCH_SUMMARY_LIMIT)) {
+      const item = document.createElement('li');
+      item.className = 'search-result';
+      item.dataset.path = match.relativePath;
+      item.dataset.line = String(match.lineNumber);
+      item.dataset.start = String(match.start);
+      item.dataset.end = String(match.end);
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'search-result-button';
+
+      const heading = document.createElement('span');
+      heading.className = 'search-result-path';
+      heading.textContent = `${displayPath(match.relativePath)}:${match.lineNumber}`;
+      heading.title = heading.textContent;
+
+      const body = document.createElement('span');
+      body.className = 'search-result-line';
+      const snippet = searchSnippet(match);
+      const mark = document.createElement('mark');
+      mark.textContent = snippet.match;
+      body.append(snippet.prefix, mark, snippet.suffix);
+
+      button.append(heading, body);
+      item.append(button);
+      fragment.append(item);
+    }
+    elements.searchResults.append(fragment);
+    elements.searchResults.hidden = false;
+    const total = matches.length;
+    const shown = Math.min(total, SEARCH_SUMMARY_LIMIT);
+    setSearchState(
+      total === shown
+        ? total === 1 ? '1 matching line' : `${total} matching lines`
+        : `Showing ${shown} of ${total} matching lines`,
+      'ready',
+    );
+  }
+
+  /** Literal search through the bridge; stale responses are dropped. */
+  async function search(rawText) {
+    if (destroyed) return { ok: false, ignored: true };
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const text = typeof rawText === 'string' ? rawText : elements.searchInput.value;
+    state.searchText = text;
+    if (!state.vault) return { ok: false, ignored: true };
+    if (text.trim() === '') {
+      clearSearchResults();
+      return { ok: true, matches: [] };
+    }
+    if (typeof api.searchNotes !== 'function') {
+      setSearchState('Search is not available in this build.', 'error');
+      return { ok: false, error: { code: 'UNAVAILABLE' } };
+    }
+    const sequence = ++searchSequence;
+    setSearchState('Searching…', 'searching');
+    const result = await callApi(api.searchNotes, {
+      text,
+      caseSensitive: elements.searchCase.checked === true,
+    });
+    if (destroyed || sequence !== searchSequence || state.searchText !== text) {
+      return { ok: false, ignored: true };
+    }
+    if (!result?.ok) {
+      elements.searchResults.replaceChildren();
+      elements.searchResults.hidden = true;
+      setSearchState(`Search failed: ${errorMessage(result, 'unknown error')}`, 'error');
+      return result;
+    }
+    const matches = Array.isArray(result.matches)
+      ? result.matches.filter((match) => match && typeof match.relativePath === 'string')
+      : [];
+    renderSearchResults(matches, text);
+    return result;
+  }
+
+  /**
+   * Put the caret on the matching line. Search offsets are UTF-8 bytes, so they
+   * are mapped back to textarea (UTF-16) indices before selecting.
+   */
+  function jumpToLine(lineNumber, startByte, endByte) {
+    if (destroyed || !state.note) return false;
+    if (state.mode === 'preview') setMode('source');
+    const value = elements.textarea.value;
+    const line = Math.max(1, Math.trunc(Number(lineNumber)) || 1);
+    const lineStart = lineStartIndex(value, line);
+    const nextBreak = value.indexOf('\n', lineStart);
+    const lineEnd = nextBreak === -1 ? value.length : nextBreak;
+    const lineText = value.slice(lineStart, lineEnd);
+    const hasSpan = Number.isFinite(Number(startByte)) && Number.isFinite(Number(endByte)) && Number(endByte) > Number(startByte);
+    const selectStart = hasSpan
+      ? lineStart + Math.min(lineText.length, byteOffsetToStringIndex(lineText, Number(startByte)))
+      : lineStart;
+    const selectEnd = hasSpan
+      ? lineStart + Math.min(lineText.length, Math.max(0, byteOffsetToStringIndex(lineText, Number(endByte))))
+      : lineStart;
+    if (typeof elements.textarea.focus === 'function') elements.textarea.focus();
+    if (typeof elements.textarea.setSelectionRange === 'function') {
+      elements.textarea.setSelectionRange(selectStart, Math.max(selectStart, selectEnd));
+    }
+    const hostWindow = document.defaultView;
+    const computed = hostWindow && typeof hostWindow.getComputedStyle === 'function'
+      ? hostWindow.getComputedStyle(elements.textarea)
+      : null;
+    const parsed = computed ? Number.parseFloat(computed.lineHeight) : NaN;
+    const lineHeight = Number.isFinite(parsed) && parsed > 0 ? parsed : 22;
+    elements.textarea.scrollTop = Math.max(0, (line - 1) * lineHeight - lineHeight * 2);
+    return true;
+  }
+
+  async function openSearchMatch(match) {
+    if (!match || typeof match.relativePath !== 'string') return { ok: false, ignored: true };
+    const opened = await openNote(match.relativePath);
+    if (!opened || opened.ok !== true) return opened;
+    jumpToLine(match.lineNumber, match.start, match.end);
+    setStatus(`Jumped to ${displayPath(match.relativePath)} line ${match.lineNumber}`, 'ready');
+    return opened;
+  }
+
+  // ---- links and backlinks --------------------------------------------------
+
+  /**
+   * Exact-path resolution only: a link target is the vault path without its
+   * Markdown extension. Aliases, bare filenames from other folders and
+   * shortest-path matching are deliberately not resolved.
+   */
+  function resolveLinkTarget(target) {
+    const raw = typeof target === 'string' ? target.trim() : '';
+    if (raw === '') return null;
+    const withoutFragment = raw.split('#')[0].trim();
+    const cleaned = withoutFragment.replace(/^\.\//, '');
+    if (cleaned === '') return null;
+    if (cleaned.startsWith('/') || cleaned.split('/').includes('..')) return null;
+    const files = state.vault && Array.isArray(state.vault.files) ? state.vault.files : [];
+    const exact = files.find((file) => file && typeof file.path === 'string' && file.path === cleaned);
+    if (exact) return exact.path;
+    const wanted = stripMarkdownExtension(cleaned);
+    if (wanted === '') return null;
+    const match = files.find(
+      (file) => file && typeof file.path === 'string' && stripMarkdownExtension(file.path) === wanted,
+    );
+    return match ? match.path : null;
+  }
+
+  async function followLink(target, line) {
+    const resolved = resolveLinkTarget(target);
+    if (!resolved) {
+      setStatus(`Linked note “${displayName(String(target))}” was not found in this vault.`, 'warning');
+      return { ok: false, error: { code: 'ENOENT', message: 'link target not found' } };
+    }
+    const opened = await openNote(resolved);
+    if (opened && opened.ok === true && Number.isFinite(Number(line)) && Number(line) > 0) {
+      jumpToLine(Number(line), NaN, NaN);
+      setStatus(`Jumped to ${displayPath(resolved)} line ${Number(line)}`, 'ready');
+    }
+    return opened;
+  }
+
+  function resetPanel(element) {
+    element.replaceChildren();
+    element.hidden = true;
+  }
+
+  function setPanelError(element, message) {
+    element.textContent = typeof message === 'string' ? message : '';
+    element.hidden = !element.textContent;
+  }
+
+  function clearNoteContext() {
+    contextSequence += 1;
+    elements.noteContext.hidden = true;
+    elements.frontmatterList.replaceChildren();
+    elements.tagList.replaceChildren();
+    resetPanel(elements.frontmatterWarning);
+    resetPanel(elements.frontmatterError);
+    elements.frontmatterEmpty.textContent = 'No frontmatter.';
+    elements.frontmatterEmpty.hidden = false;
+    elements.linkList.replaceChildren();
+    resetPanel(elements.linksError);
+    elements.linksEmpty.textContent = 'No outgoing links.';
+    elements.linksEmpty.hidden = false;
+    elements.backlinkList.replaceChildren();
+    resetPanel(elements.backlinksError);
+    elements.backlinksEmpty.textContent = 'No notes link here.';
+    elements.backlinksEmpty.hidden = false;
+  }
+
+  /** Read-only frontmatter and tags; nothing here is editable. */
+  function renderFrontmatter(result, note) {
+    elements.frontmatterList.replaceChildren();
+    elements.tagList.replaceChildren();
+    elements.frontmatterEmpty.hidden = true;
+    elements.frontmatterEmpty.textContent = 'No frontmatter.';
+    resetPanel(elements.frontmatterWarning);
+    resetPanel(elements.frontmatterError);
+
+    if (!result) {
+      elements.frontmatterEmpty.textContent = 'Properties are unavailable.';
+      elements.frontmatterEmpty.hidden = false;
+      return;
+    }
+    if (result.ok !== true) {
+      setPanelError(
+        elements.frontmatterError,
+        `Could not read frontmatter: ${errorMessage(result, 'unknown error')}`,
+      );
+      return;
+    }
+
+    const frontmatter = result.frontmatter ?? {};
+    const properties = Array.isArray(frontmatter.properties) ? frontmatter.properties : [];
+    const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags : [];
+    const malformed = frontmatter.present !== true && hasUnclosedFrontmatter(note?.content);
+
+    if (malformed) {
+      elements.frontmatterWarning.textContent =
+        'Frontmatter is not closed: this note starts with “---” but has no closing delimiter. ' +
+        'Pumice shows no properties or tags for it.';
+      elements.frontmatterWarning.hidden = false;
+    } else if (properties.length === 0 && tags.length === 0) {
+      elements.frontmatterEmpty.textContent =
+        frontmatter.present === true ? 'Frontmatter has no properties.' : 'No frontmatter.';
+      elements.frontmatterEmpty.hidden = false;
+    }
+
+    for (const property of properties) {
+      const key = document.createElement('dt');
+      key.className = 'frontmatter-key';
+      key.textContent = String(property?.key ?? '');
+      const value = document.createElement('dd');
+      value.className = 'frontmatter-value';
+      value.textContent = String(property?.value ?? '');
+      elements.frontmatterList.append(key, value);
+    }
+    for (const tag of tags) {
+      const chip = document.createElement('li');
+      chip.className = 'tag-chip';
+      chip.textContent = String(tag);
+      elements.tagList.append(chip);
+    }
+  }
+
+  function linkButton({ label, meta, target, line, resolved }) {
+    const item = document.createElement('li');
+    item.className = 'link-item';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = resolved ? 'link-button' : 'link-button is-missing';
+    button.dataset.target = String(target);
+    button.dataset.line = line === null || line === undefined ? '' : String(line);
+    button.dataset.resolved = resolved ? 'true' : 'false';
+    const text = document.createElement('span');
+    text.className = 'link-text';
+    text.textContent = label;
+    const detail = document.createElement('span');
+    detail.className = 'link-meta';
+    detail.textContent = meta;
+    button.append(text, detail);
+    item.append(button);
+    return item;
+  }
+
+  function renderLinks(result) {
+    elements.linkList.replaceChildren();
+    resetPanel(elements.linksError);
+    elements.linksEmpty.hidden = true;
+    elements.linksEmpty.textContent = 'No outgoing links.';
+    if (!result) {
+      elements.linksEmpty.textContent = 'Links are unavailable.';
+      elements.linksEmpty.hidden = false;
+      return;
+    }
+    if (result.ok !== true) {
+      setPanelError(elements.linksError, `Could not read links: ${errorMessage(result, 'unknown error')}`);
+      return;
+    }
+    const links = Array.isArray(result.links) ? result.links : [];
+    for (const link of links) {
+      const target = typeof link?.target === 'string' ? link.target : '';
+      if (target === '') continue;
+      const resolved = resolveLinkTarget(target);
+      const label = typeof link.text === 'string' && link.text.trim() !== ''
+        ? link.text
+        : link.heading ? `${target}#${link.heading}` : target;
+      const meta = resolved
+        ? `${displayPath(resolved)} · line ${link.line ?? '?'}`
+        : `${displayName(target)} · not found`;
+      elements.linkList.append(linkButton({ label, meta, target, line: link.line, resolved: Boolean(resolved) }));
+    }
+    if (elements.linkList.childElementCount === 0) {
+      elements.linksEmpty.textContent = 'No outgoing links.';
+      elements.linksEmpty.hidden = false;
+    }
+  }
+
+  function renderBacklinks(result) {
+    elements.backlinkList.replaceChildren();
+    resetPanel(elements.backlinksError);
+    elements.backlinksEmpty.hidden = true;
+    elements.backlinksEmpty.textContent = 'No notes link here.';
+    if (!result) {
+      elements.backlinksEmpty.textContent = 'Backlinks are unavailable.';
+      elements.backlinksEmpty.hidden = false;
+      return;
+    }
+    if (result.ok !== true) {
+      setPanelError(
+        elements.backlinksError,
+        `Could not read backlinks: ${errorMessage(result, 'unknown error')}`,
+      );
+      return;
+    }
+    const backlinks = Array.isArray(result.backlinks) ? result.backlinks : [];
+    for (const backlink of backlinks) {
+      const path = typeof backlink?.relativePath === 'string' ? backlink.relativePath : '';
+      if (path === '') continue;
+      const label = typeof backlink.text === 'string' && backlink.text.trim() !== ''
+        ? backlink.text
+        : displayPath(path);
+      elements.backlinkList.append(linkButton({
+        label,
+        meta: `${displayPath(path)} · line ${backlink.line ?? '?'}`,
+        target: path,
+        line: backlink.line,
+        resolved: Boolean(listedFile(path)),
+      }));
+    }
+    if (elements.backlinkList.childElementCount === 0) {
+      elements.backlinksEmpty.textContent = 'No notes link here.';
+      elements.backlinksEmpty.hidden = false;
+    }
+  }
+
+  /**
+   * Load frontmatter/tags, outgoing links and backlinks for the open note.
+   * This reads the note on disk through the core; it never writes, and a stale
+   * response cannot overwrite a newer note's panels.
+   */
+  async function refreshNoteContext() {
+    const note = state.note;
+    if (destroyed || !note) {
+      clearNoteContext();
+      return { ok: false, ignored: true };
+    }
+    const supported = ['noteFrontmatter', 'noteLinks', 'noteBacklinks'].some(
+      (name) => typeof api[name] === 'function',
+    );
+    if (!supported) {
+      elements.noteContext.hidden = true;
+      return { ok: false, ignored: true };
+    }
+    const sequence = ++contextSequence;
+    const [frontmatter, links, backlinks] = await Promise.all([
+      typeof api.noteFrontmatter === 'function' ? callApi(api.noteFrontmatter, note.path) : Promise.resolve(null),
+      typeof api.noteLinks === 'function' ? callApi(api.noteLinks, note.path) : Promise.resolve(null),
+      typeof api.noteBacklinks === 'function' ? callApi(api.noteBacklinks, note.path) : Promise.resolve(null),
+    ]);
+    if (destroyed || sequence !== contextSequence || state.note !== note) {
+      return { ok: false, ignored: true };
+    }
+    elements.noteContext.hidden = false;
+    renderFrontmatter(frontmatter, note);
+    renderLinks(links);
+    renderBacklinks(backlinks);
+    return { ok: true };
+  }
+
+  // ---- the workflow ---------------------------------------------------------
+
   async function openVault() {
     if (state.saving || openingVault || confirming) return { ok: false, ignored: true };
     if (state.dirty && !(await confirmDiscardIfDirty())) {
@@ -1043,6 +1563,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     }
     applyNote(result.note);
     if (!quiet) setStatus(`Editing ${displayPath(notePath)}`, 'ready');
+    refreshNoteContext();
     return result;
   }
 
@@ -1058,9 +1579,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
   async function openNote(notePath) {
     if (state.saving || openingVault || confirming) return { ok: false, ignored: true };
-    if (destroyed) return;
-    if (typeof notePath !== 'string' || notePath.trim() === '') return;
-    if (state.note && state.note.path === notePath) return;
+    if (destroyed) return { ok: false, ignored: true };
+    if (typeof notePath !== 'string' || notePath.trim() === '') return { ok: false, ignored: true };
+    if (state.note && state.note.path === notePath) return { ok: true, unchanged: true };
 
     const listed = listedFile(notePath);
     if (listed && listed.utf8 === false) {
@@ -1127,6 +1648,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
         stillDirty ? 'warning' : 'ready',
       );
       updateButtons();
+      refreshNoteContext();
       return result;
     }
 
@@ -1215,6 +1737,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     }
     applyNote(result.note);
     setStatus(quiet ? 'Reloaded after external change' : `Reloaded ${displayPath(notePath)}`, quiet ? 'warning' : 'ready');
+    refreshNoteContext();
     return result;
   }
 
@@ -1421,6 +1944,70 @@ export function createVaultController({ document, api, view, confirm = () => fal
     }
   }
 
+  function handleSearchSubmit(event) {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    search(elements.searchInput.value);
+  }
+
+  function handleSearchInput() {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      search(elements.searchInput.value);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  function handleSearchCaseChange() {
+    if (elements.searchInput.value.trim() === '') return;
+    search(elements.searchInput.value);
+  }
+
+  function handleSearchResultClick(event) {
+    const button = event.target?.closest?.('button.search-result-button');
+    if (!button || !elements.searchResults.contains(button)) return;
+    const item = button.closest('li.search-result');
+    if (!item) return;
+    openSearchMatch({
+      relativePath: item.dataset.path,
+      lineNumber: Number(item.dataset.line),
+      start: Number(item.dataset.start),
+      end: Number(item.dataset.end),
+    });
+  }
+
+  function handleLinkClick(event) {
+    const button = event.target?.closest?.('button.link-button');
+    if (!button) return;
+    const target = button.dataset.target;
+    if (!target) return;
+    if (button.dataset.resolved !== 'true') {
+      setStatus(`Linked note “${displayName(target)}” was not found in this vault.`, 'warning');
+      return;
+    }
+    const line = button.dataset.line === '' || button.dataset.line === undefined
+      ? null
+      : Number(button.dataset.line);
+    followLink(target, line);
+  }
+
+  // The preview announces wiki links and relative Markdown links as events;
+  // this controller is the only listener that turns them into a note switch.
+  function handleOpenNoteEvent(event) {
+    if (destroyed) return;
+    const target = event?.detail?.target;
+    if (typeof target !== 'string' || target.trim() === '') return;
+    followLink(target, null);
+  }
+
+  function handleOpenExternalEvent(event) {
+    if (destroyed) return;
+    const href = event?.detail?.href;
+    if (typeof href !== 'string' || schemeOf(href)) return;
+    const target = href.split('#')[0];
+    if (target.trim() === '') return;
+    followLink(target, null);
+  }
+
   elements.fileItems.addEventListener('click', handleFileClick);
   elements.fileItems.addEventListener('keydown', handleFileKeydown);
   elements.fileItems.addEventListener('contextmenu', handleFilesContextMenu);
@@ -1443,6 +2030,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
   for (const button of Object.values(elements.modeButtons)) {
     button.addEventListener('click', handleModeClick);
   }
+  elements.searchForm.addEventListener('submit', handleSearchSubmit);
+  elements.searchInput.addEventListener('input', handleSearchInput);
+  elements.searchCase.addEventListener('change', handleSearchCaseChange);
+  elements.searchResults.addEventListener('click', handleSearchResultClick);
+  elements.linkList.addEventListener('click', handleLinkClick);
+  elements.backlinkList.addEventListener('click', handleLinkClick);
+  document.addEventListener(WIKI_LINK_EVENT, handleOpenNoteEvent);
+  document.addEventListener(EXTERNAL_LINK_EVENT, handleOpenExternalEvent);
   document.addEventListener('keydown', handleShortcut);
   document.addEventListener('keydown', handleMenuKeydown);
   document.addEventListener('click', handleDocumentClick);
@@ -1450,6 +2045,10 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
   function destroy() {
     destroyed = true;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
     elements.fileItems.removeEventListener('click', handleFileClick);
     elements.fileItems.removeEventListener('keydown', handleFileKeydown);
     elements.fileItems.removeEventListener('contextmenu', handleFilesContextMenu);
@@ -1474,6 +2073,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     }
     document.removeEventListener('keydown', handleMenuKeydown);
     document.removeEventListener('click', handleDocumentClick);
+    elements.searchForm.removeEventListener('submit', handleSearchSubmit);
+    elements.searchInput.removeEventListener('input', handleSearchInput);
+    elements.searchCase.removeEventListener('change', handleSearchCaseChange);
+    elements.searchResults.removeEventListener('click', handleSearchResultClick);
+    elements.linkList.removeEventListener('click', handleLinkClick);
+    elements.backlinkList.removeEventListener('click', handleLinkClick);
+    document.removeEventListener(WIKI_LINK_EVENT, handleOpenNoteEvent);
+    document.removeEventListener(EXTERNAL_LINK_EVENT, handleOpenExternalEvent);
     preview.destroy();
     document.removeEventListener('keydown', handleShortcut);
     if (hostWindow && typeof hostWindow.removeEventListener === 'function') {
@@ -1494,6 +2101,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
       mode: state.mode,
       previewVisible: !elements.preview.hidden,
       folders: [...state.folders],
+      searchState: elements.searchState.dataset.state,
+      searchMatches: elements.searchResults.querySelectorAll('li.search-result').length,
+      contextVisible: !elements.noteContext.hidden,
     };
   }
 
@@ -1509,14 +2119,17 @@ export function createVaultController({ document, api, view, confirm = () => fal
     getState,
     moveNote,
     openFileMenu,
+    jumpToLine,
     openNote,
     openPathDialog,
     openVault,
     overwrite,
+    refreshNoteContext,
     reload,
     renameFolder,
     renameNote,
     save,
+    search,
     setMode,
   };
 }
