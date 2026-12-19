@@ -3,16 +3,24 @@ use pumice_core::{Vault, WriteOptions};
 #[test]
 fn whitespace_paths_are_distinct_for_listing_and_checked_save() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(" folder ")).unwrap();
-    std::fs::write(dir.path().join(" folder / a.md"), "original").unwrap();
-    std::fs::write(dir.path().join(" folder /a.md"), "neighbor").unwrap();
+    // Trailing spaces are illegal/stripped by NTFS on Windows; keep leading
+    // space coverage cross-platform and trailing space coverage on Unix.
+    #[cfg(unix)]
+    let folder = " folder ";
+    #[cfg(not(unix))]
+    let folder = " folder";
+    let spaced = format!("{folder}/ a.md");
+    let plain = format!("{folder}/a.md");
+    std::fs::create_dir(dir.path().join(folder)).unwrap();
+    std::fs::write(dir.path().join(&spaced), "original").unwrap();
+    std::fs::write(dir.path().join(&plain), "neighbor").unwrap();
     let vault = Vault::open(dir.path()).unwrap();
     let entries = vault.list(Default::default()).unwrap();
-    assert!(entries.iter().any(|e| e.relative_path == " folder / a.md"));
-    let note = vault.read(" folder / a.md").unwrap();
+    assert!(entries.iter().any(|e| e.relative_path == spaced));
+    let note = vault.read(&spaced).unwrap();
     vault.write(&note.relative_path, "edited", WriteOptions { expected_version: Some(note.version), ..Default::default() }).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join(" folder / a.md")).unwrap(), "edited");
-    assert_eq!(std::fs::read_to_string(dir.path().join(" folder /a.md")).unwrap(), "neighbor");
+    assert_eq!(std::fs::read_to_string(dir.path().join(&spaced)).unwrap(), "edited");
+    assert_eq!(std::fs::read_to_string(dir.path().join(&plain)).unwrap(), "neighbor");
 }
 
 #[cfg(unix)]

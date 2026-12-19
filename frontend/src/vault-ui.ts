@@ -17,6 +17,7 @@
  */
 
 import { EXTERNAL_LINK_EVENT, WIKI_LINK_EVENT, createMarkdownPreview, schemeOf } from './markdown';
+import { vaultImageSrc } from './asset-url';
 import { displayName, displayPath } from './ui';
 
 const EMPTY_TITLE = 'Nothing open';
@@ -274,8 +275,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
   // The preview never navigates and never touches the filesystem: wiki-link and
   // external-link clicks are announced as `pumice:open-note` /
-  // `pumice:open-external` events that bubble to `document`.
-  const preview = createMarkdownPreview({ document, container: elements.preview });
+  // `pumice:open-external` events that bubble to `document`. Images are
+  // rewritten to the shell's local image protocol, which revalidates the path
+  // against the open vault.
+  const preview = createMarkdownPreview({
+    document,
+    container: elements.preview,
+    imageUrl: vaultImageSrc,
+  });
 
   // ---- presentation helpers -------------------------------------------------
 
@@ -1796,9 +1803,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
   // ---- wiring ---------------------------------------------------------------
 
   /**
-   * Dirty-close guard, renderer half. Cancelling `beforeunload` is what makes
-   * Electron emit `will-prevent-unload` on the window; the main process
-   * (src/main/close-guard.js) then asks the user before discarding the draft.
+   * Dirty-close guard, browser half. Cancelling `beforeunload` protects plain
+   * webview reloads; the Tauri shell enforces close confirmation through
+   * `close-guard.ts` (`onCloseRequested`) and the native `set_dirty` guard.
    */
   const hostWindow = document.defaultView;
   function handleBeforeUnload(event) {

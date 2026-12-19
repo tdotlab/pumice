@@ -26,10 +26,18 @@ fn create_folder_creates_nested_directory_and_returns_path() {
 fn create_folder_accepts_hidden_whitespace_and_unicode_names() {
     let dir = tempfile::tempdir().unwrap();
     let vault = Vault::open(dir.path()).unwrap();
-    for name in [".hidden", " two words ", "Ünïcode", "trailing."] {
+    #[cfg(unix)]
+    let names = [".hidden", " two words ", "Ünïcode", "trailing."];
+    #[cfg(not(unix))]
+    let names = [".hidden", " two words", "Ünïcode"];
+    for name in names {
         let created = vault.create_folder(name).unwrap();
         assert_eq!(created.relative_path, name);
         assert!(dir.path().join(name).is_dir(), "{name}");
+    }
+    #[cfg(windows)]
+    for bad in [" two words ", "trailing."] {
+        assert_error_code(vault.create_folder(bad).unwrap_err(), &["INVALID_PATH"]);
     }
 }
 

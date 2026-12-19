@@ -10,6 +10,7 @@ import {
   renderMarkdownHtml,
   schemeOf,
 } from '../src/markdown.ts';
+import { vaultImageSrc } from '../src/asset-url.ts';
 import { createShellView } from '../src/ui.ts';
 import { createVaultController } from '../src/vault-ui.ts';
 
@@ -67,14 +68,14 @@ const RICH = [
   '',
 ].join('\n');
 
-async function mountPreview() {
+async function mountPreview(options = {}) {
   const dom = await loadShellDom();
   const { document } = dom.window;
   const container = document.querySelector('[data-testid="note-preview"]');
   const events = [];
   document.addEventListener('pumice:open-note', (event) => events.push(['open-note', event.detail]));
   document.addEventListener('pumice:open-external', (event) => events.push(['open-external', event.detail]));
-  const pane = createMarkdownPreview({ document, container });
+  const pane = createMarkdownPreview({ document, container, ...options });
   const q = (selector) => container.querySelector(selector);
   return { dom, document, window: dom.window, container, pane, events, q };
 }
@@ -168,6 +169,63 @@ test('preview renders links and relative images without reaching the network', a
   assert.equal(image.getAttribute('src'), 'images/pic.png');
   assert.equal(image.getAttribute('decoding'), 'async');
   assert.equal(image.getAttribute('loading'), null, 'the browser must attempt the image itself');
+});
+
+test('preview rewrites vault-relative images through the local asset resolver', async () => {
+  const resolved = [];
+  const { container, pane, window } = await mountPreview({
+    imageUrl: (path) => {
+      resolved.push(path);
+      return vaultImageSrc(path);
+    },
+  });
+  pane.render(
+    [
+      '![pic](<images/pic one.png>)',
+      '',
+      '![remote](https://example.com/tracker.png)',
+      '',
+      '![absolute](/etc/passwd.png)',
+    ].join('\n'),
+    'notes/daily.md',
+  );
+
+  const image = container.querySelector('img');
+  assert.equal(image.getAttribute('src'), 'pumice-image://localhost/images/pic%20one.png');
+  assert.equal(image.getAttribute('data-vault-src'), 'images/pic one.png');
+  assert.deepEqual(
+    resolved,
+    ['images/pic%20one.png'],
+    'only sanitised vault-relative paths reach the resolver',
+  );
+
+  assert.equal(container.querySelectorAll('img').length, 1, 'blocked images never become asset URLs');
+  const placeholders = [...container.querySelectorAll('[data-testid="preview-missing-image"]')];
+  assert.equal(placeholders.length, 2);
+  assert.equal(placeholders[0].getAttribute('data-reason'), 'remote');
+  assert.equal(placeholders[1].getAttribute('data-reason'), 'absolute');
+
+  // A failed local image still names the vault-relative source and then shows
+  // the missing-image placeholder.
+  image.dispatchEvent(new window.Event('error'));
+  const missing = container.querySelector('[data-testid="preview-missing-image"]');
+  assert.ok(missing);
+  assert.equal(missing.getAttribute('data-src'), 'images/pic one.png');
+  assert.equal(missing.getAttribute('data-reason'), 'not-found');
+});
+
+test('a resolver that throws or returns nothing leaves the original src untouched', async () => {
+  const { container, pane } = await mountPreview({
+    imageUrl: (path) => {
+      if (path.includes('throws')) throw new Error('resolver failed');
+      return '';
+    },
+  });
+  pane.render('![a](images/throws.png)\n\n![b](images/empty.png)', 'notes/daily.md');
+
+  const sources = [...container.querySelectorAll('img')].map((image) => image.getAttribute('src'));
+  assert.deepEqual(sources, ['images/throws.png', 'images/empty.png']);
+  assert.equal(container.querySelectorAll('img[data-vault-src]').length, 0);
 });
 
 test('preview is read-only: no form, input or button survives rendering', async () => {
@@ -438,6 +496,31 @@ test('preview mode hides the textarea and renders the open note', async () => {
   assert.match(preview.textContent, /Some/);
   assert.equal(preview.querySelector('em').textContent, 'text');
   assert.equal(q('editor-body').classList.contains('is-split'), false);
+});
+
+test('the open vault preview points local images at the image protocol', async () => {
+  const content = [
+    '# Daily',
+    '',
+    '![pic](<images/pic one.png>)',
+    '',
+    '![remote](https://example.com/tracker.png)',
+    '',
+  ].join('\n');
+  const { q, controller } = await mountOpenNote({
+    handlers: {
+      readNote: () => ({ ok: true, note: { ...NOTE.note, content } }),
+    },
+  });
+  controller.setMode('preview');
+
+  const preview = q('note-preview');
+  const image = preview.querySelector('img');
+  assert.equal(image.getAttribute('src'), 'pumice-image://localhost/images/pic%20one.png');
+  assert.equal(image.getAttribute('data-vault-src'), 'images/pic one.png');
+  const placeholders = [...preview.querySelectorAll('[data-testid="preview-missing-image"]')];
+  assert.equal(placeholders.length, 1, 'the remote image keeps its blocked placeholder');
+  assert.equal(placeholders[0].getAttribute('data-reason'), 'remote');
 });
 
 test('split mode shows the source and the rendered note together', async () => {

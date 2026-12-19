@@ -32,6 +32,7 @@
 //! # }
 //! ```
 
+mod assets;
 mod error;
 mod folders;
 mod frontmatter;
@@ -43,6 +44,7 @@ mod safeio;
 mod search;
 mod vault;
 
+pub use assets::{ImageAsset, MAX_IMAGE_BYTES};
 pub use error::VaultError;
 pub use frontmatter::{normalize_tag, parse_frontmatter, Frontmatter, FrontmatterProperty};
 pub use links::{normalize_link_target, parse_links, Backlink, Link, LinkKind};

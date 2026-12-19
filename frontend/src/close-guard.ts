@@ -3,7 +3,7 @@ export interface CloseWindow {
   destroy(): Promise<void>;
 }
 
-/** Tauri does not use Electron's will-prevent-unload guard. */
+/** Tauri intercepts window close via `onCloseRequested` before destroying the window. */
 export async function installCloseGuard(window: CloseWindow, isDirty: () => boolean, confirm: (message: string) => boolean | Promise<boolean>): Promise<() => void> {
   let closing = false;
   return window.onCloseRequested(async event => {

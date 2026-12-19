@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{ "label": "main", "title": "Pumice", "width": 1180, "height": 780, "minWidth": 760, "minHeight": 480 }],
-    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
+    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: pumice-image: http://pumice-image.localhost; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": false }
 }

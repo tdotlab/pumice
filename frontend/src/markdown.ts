@@ -212,11 +212,18 @@ function noticeFor(document, message) {
  * filesystem access, no network. Events leave through `CustomEvent`s that
  * bubble to `document`, where the app can decide what to do.
  */
-export function createMarkdownPreview({ document, container, onOpenNote = () => {}, onOpenExternal = () => {} }: {
+export function createMarkdownPreview({ document, container, onOpenNote = () => {}, onOpenExternal = () => {}, imageUrl = null }: {
   document?: any;
   container?: any;
   onOpenNote?: (detail: { path: string; target: string }) => void;
   onOpenExternal?: (detail: { path: string; href: string }) => void;
+  /**
+   * Maps a sanitised, vault-relative image path to the shell's local asset
+   * URL. Returning an empty string leaves the original reference in place.
+   * The callback never decides whether an image is allowed; the sanitiser has
+   * already stripped remote and absolute references before this runs.
+   */
+  imageUrl?: ((path: string) => string) | null;
 } = {}) {
   if (!document) throw new TypeError('document is required');
   if (!container || typeof container.replaceChildren !== 'function') {
@@ -253,7 +260,11 @@ export function createMarkdownPreview({ document, container, onOpenNote = () => 
     if (!target || target.tagName !== 'IMG' || !container.contains(target)) return;
     if (target.dataset.broken === 'true') return;
     target.dataset.broken = 'true';
-    const source = target.getAttribute('src') || target.getAttribute('data-src') || '';
+    const source =
+      target.getAttribute('data-vault-src') ||
+      target.getAttribute('src') ||
+      target.getAttribute('data-src') ||
+      '';
     target.replaceWith(
       mediaPlaceholder(document, { source, alt: target.getAttribute('alt') || '', reason: 'not-found' }),
     );
@@ -284,6 +295,31 @@ export function createMarkdownPreview({ document, container, onOpenNote = () => 
 
     // `renderMarkdownHtml` returns DOMPurify output, never raw vault text.
     container.innerHTML = renderMarkdownHtml(document, text);
+    if (imageUrl) {
+      for (const image of [...container.querySelectorAll('img[src]')]) {
+        const source = image.getAttribute('src');
+        if (!source) continue;
+        let resolved = '';
+        try {
+          resolved = imageUrl(source);
+        } catch {
+          resolved = '';
+        }
+        if (typeof resolved === 'string' && resolved !== '') {
+          // Keep the vault-relative spelling for placeholders and debugging;
+          // the webview only ever sees the local asset URL. marked encodes
+          // spaces and Unicode, so decode once for the human-facing label.
+          let label = source;
+          try {
+            label = decodeURIComponent(source);
+          } catch {
+            // A literal `%` that marked left unescaped is already a label.
+          }
+          image.setAttribute('data-vault-src', label);
+          image.setAttribute('src', resolved);
+        }
+      }
+    }
     replaceBlockedImages();
   }
 

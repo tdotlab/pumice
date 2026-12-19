@@ -12,6 +12,20 @@ fn fail(error: VaultError) -> Value {
 fn error(code: &str, message: &str, path: Option<&str>) -> Value {
     json!({"ok": false, "error": {"code": code, "message": message, "path": path, "reason": null}})
 }
+/// A `VaultError` for the binary-response image route, which bypasses the
+/// JSON envelope helpers above.
+fn vault_error(code: &str, path: Option<&str>) -> VaultError {
+    VaultError {
+        code: code.into(),
+        message: code.into(),
+        path: path.map(str::to_owned),
+        reason: None,
+        expected_version: None,
+        actual_version: None,
+        expected_mtime_ms: None,
+        actual_mtime_ms: None,
+    }
+}
 fn object<T: Serialize>(item: T) -> Value {
     let mut value = serde_json::to_value(item).expect("core note is serializable");
     if let Some(map) = value.as_object_mut() {
@@ -98,6 +112,18 @@ impl Session {
             Ok(note) => json!({"ok":true,"note":object(note)}),
             Err(e) => fail(e),
         })
+    }
+    /// Used by the image protocol, which returns bytes rather than JSON. The
+    /// vault stays behind the same lock as note reads; a missing vault is a
+    /// plain error so the protocol can answer 404.
+    pub fn image(&self, path: &str) -> Result<pumice_core::ImageAsset, VaultError> {
+        match self.0.lock() {
+            Ok(lock) => match lock.as_ref() {
+                Some(vault) => vault.read_image(path),
+                None => Err(vault_error("NO_VAULT", Some(path))),
+            },
+            Err(_) => Err(vault_error("VAULT_ERROR", None)),
+        }
     }
     pub fn stat(&self, path: &str) -> Value {
         self.with_vault(|v| match v.read(path) {

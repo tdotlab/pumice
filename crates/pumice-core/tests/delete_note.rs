@@ -108,14 +108,18 @@ fn delete_note_handles_hidden_whitespace_unicode_and_non_utf8_content() {
     std::fs::write(dir.path().join("a.md"), "plain").unwrap();
     std::fs::write(dir.path().join("Ünïcode.md"), "u").unwrap();
     std::fs::write(dir.path().join("raw.md"), [0xff, 0xfe]).unwrap();
-    std::fs::write(dir.path().join("CASE.md"), "upper").unwrap();
-    std::fs::write(dir.path().join("case.md"), "lower").unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.path().join("CASE.md"), "upper").unwrap();
+        std::fs::write(dir.path().join("case.md"), "lower").unwrap();
+    }
     let vault = Vault::open(dir.path()).unwrap();
 
     vault.delete_note(".hidden.md").unwrap();
     vault.delete_note(" a.md").unwrap();
     vault.delete_note("Ünïcode.md").unwrap();
     vault.delete_note("raw.md").unwrap();
+    #[cfg(unix)]
     vault.delete_note("CASE.md").unwrap();
 
     assert!(!dir.path().join(".hidden.md").exists());
@@ -126,8 +130,11 @@ fn delete_note_handles_hidden_whitespace_unicode_and_non_utf8_content() {
     );
     assert!(!dir.path().join("Ünïcode.md").exists());
     assert!(!dir.path().join("raw.md").exists());
-    assert!(dir.path().join("case.md").exists());
-    assert!(!dir.path().join("CASE.md").exists());
+    #[cfg(unix)]
+    {
+        assert!(dir.path().join("case.md").exists());
+        assert!(!dir.path().join("CASE.md").exists());
+    }
 }
 
 #[cfg(unix)]

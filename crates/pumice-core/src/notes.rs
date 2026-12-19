@@ -42,7 +42,9 @@ use crate::vault::mtime;
 use std::io::Write;
 
 #[cfg(not(target_os = "linux"))]
-use crate::vault::{fsync_dir, occupied_error, rename_noreplace};
+use crate::vault::{
+    fsync_dir, occupied_error, persist_noclobber_with_retry, persist_with_retry, rename_noreplace,
+};
 
 /// Builds the `CONFLICT` error the UI expects from a version/mtime mismatch.
 fn conflict_error(
@@ -639,6 +641,8 @@ impl Vault {
     /// produces precise error codes and is never trusted for overwrite safety.
     pub fn create_note(&self, path: &str, content: &str) -> Result<WriteResult, VaultError> {
         reject_parent_components(path)?;
+        #[cfg(windows)]
+        crate::vault::reject_windows_invalid_path(path)?;
         #[cfg(target_os = "linux")]
         return {
             self.create_pinned(path, content)
@@ -666,6 +670,8 @@ impl Vault {
     pub fn rename_note(&self, from: &str, to: &str) -> Result<WriteResult, VaultError> {
         reject_parent_components(from)?;
         reject_parent_components(to)?;
+        #[cfg(windows)]
+        crate::vault::reject_windows_invalid_path(to)?;
         #[cfg(target_os = "linux")]
         return {
             self.rename_pinned(from, to, None)
@@ -699,6 +705,8 @@ impl Vault {
     ) -> Result<WriteResult, VaultError> {
         reject_parent_components(from)?;
         reject_parent_components(to)?;
+        #[cfg(windows)]
+        crate::vault::reject_windows_invalid_path(to)?;
         #[cfg(target_os = "linux")]
         return {
             self.rename_pinned(from, to, Some(expected_version))
@@ -836,8 +844,7 @@ impl Vault {
                 .map_err(|e| ioe(e, Some(&api)))?;
         }
         temp.as_file().sync_all().map_err(|e| ioe(e, Some(&api)))?;
-        temp.persist(&target)
-            .map_err(|e| ioe(e.error, Some(&api)))?;
+        persist_with_retry(temp, &target).map_err(|e| ioe(e.error, Some(&api)))?;
         fsync_dir(parent);
         self.write_result(&target, api, content.as_bytes())
     }
@@ -855,8 +862,7 @@ impl Vault {
         temp.write_all(content.as_bytes())
             .map_err(|e| ioe(e, Some(&api)))?;
         temp.as_file().sync_all().map_err(|e| ioe(e, Some(&api)))?;
-        temp.persist_noclobber(&target)
-            .map_err(|e| ioe(e.error, Some(&api)))?;
+        persist_noclobber_with_retry(temp, &target).map_err(|e| ioe(e.error, Some(&api)))?;
         fsync_dir(parent);
         self.write_result(&target, api, content.as_bytes())
     }
@@ -877,6 +883,19 @@ impl Vault {
         self.existing(&source, &from_api)?;
         let parent = target.parent().unwrap();
         self.checked_parent(parent, &to_api)?;
+        #[cfg(windows)]
+        if crate::vault::is_same_entry_case_only(&source, &target, &from_api, &to_api) {
+            crate::vault::rename_case_only(&source, &target, parent)
+                .map_err(|e| ioe(e, Some(&to_api)))?;
+            fsync_dir(parent);
+            let (bytes, meta) = self.existing(&target, &to_api)?;
+            return Ok(WriteResult {
+                relative_path: to_api,
+                version: hash(&bytes),
+                size: bytes.len() as u64,
+                mtime_ms: mtime(&meta),
+            });
+        }
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(error("SECURITY", Some(&to_api)))

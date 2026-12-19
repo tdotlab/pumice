@@ -22,6 +22,8 @@ impl Vault {
     /// root (`.`) are refused, and a `..` component is always `SECURITY`.
     /// A symlinked parent that resolves outside the vault is `SECURITY`.
     pub fn create_folder(&self, path: &str) -> Result<FolderEntry, VaultError> {
+        #[cfg(windows)]
+        crate::vault::reject_windows_invalid_path(path)?;
         let (target, api) = self.resolve_folder(path)?;
         let parent = target.parent().unwrap();
         self.checked_parent(parent, &api)?;
@@ -47,6 +49,8 @@ impl Vault {
     /// the filesystem. Moving a folder into itself or one of its descendants
     /// is `INVALID_TARGET`. Returns the normalized destination path.
     pub fn rename_folder(&self, from: &str, to: &str) -> Result<FolderEntry, VaultError> {
+        #[cfg(windows)]
+        crate::vault::reject_windows_invalid_path(to)?;
         let (source, from_api) = self.resolve_folder(from)?;
         let (target, to_api) = self.resolve_folder(to)?;
         let meta = fs::symlink_metadata(&source).map_err(|e| ioe(e, Some(&from_api)))?;
@@ -67,6 +71,15 @@ impl Vault {
         }
         let parent = target.parent().unwrap();
         let real_parent = self.checked_parent(parent, &to_api)?;
+        #[cfg(windows)]
+        if crate::vault::is_same_entry_case_only(&source, &target, &from_api, &to_api) {
+            crate::vault::rename_case_only(&source, &target, &real_parent)
+                .map_err(|e| ioe(e, Some(&to_api)))?;
+            fsync_dir(&real_parent);
+            return Ok(FolderEntry {
+                relative_path: to_api,
+            });
+        }
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(error("SECURITY", Some(&to_api)))

@@ -85,13 +85,12 @@ impl Vault {
         });
     }
 
-    /// Resolves a note path to a filesystem path plus its normalized API path.
+    /// Lexically normalizes a vault-relative path to `(relative_path, api_path)`.
     ///
-    /// `.` and `..` are normalized (a leading `..` is `SECURITY`), absolute
-    /// paths and NUL bytes are `INVALID_PATH`, and non-Markdown extensions are
-    /// `NOT_MARKDOWN`. This intentionally does not canonicalize symlinks: the
-    /// callers additionally check the parent directory and the target itself.
-    pub(crate) fn resolve(&self, path: &str) -> Result<(PathBuf, String), VaultError> {
+    /// `.` and `..` are normalized (climbing above the root is `SECURITY`),
+    /// empty/absolute paths and NUL bytes are `INVALID_PATH`. Does not check
+    /// extensions or touch the filesystem.
+    pub(crate) fn normalize_relative(&self, path: &str) -> Result<(PathBuf, String), VaultError> {
         if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
             return Err(error("INVALID_PATH", Some(path)));
         }
@@ -112,6 +111,17 @@ impl Vault {
             return Err(error("SECURITY", Some(path)));
         }
         let api = to_api_path(&relative);
+        Ok((relative, api))
+    }
+
+    /// Resolves a note path to a filesystem path plus its normalized API path.
+    ///
+    /// `.` and `..` are normalized (a leading `..` is `SECURITY`), absolute
+    /// paths and NUL bytes are `INVALID_PATH`, and non-Markdown extensions are
+    /// `NOT_MARKDOWN`. This intentionally does not canonicalize symlinks: the
+    /// callers additionally check the parent directory and the target itself.
+    pub(crate) fn resolve(&self, path: &str) -> Result<(PathBuf, String), VaultError> {
+        let (relative, api) = self.normalize_relative(path)?;
         if !self.is_markdown_extension(relative.extension()) {
             return Err(error("NOT_MARKDOWN", Some(&api)));
         }
@@ -133,6 +143,17 @@ impl Vault {
         target: &Path,
         api: &str,
     ) -> Result<(Vec<u8>, fs::Metadata), VaultError> {
+        self.existing_with_limit(target, api, None)
+    }
+
+    /// Like [`Vault::existing`], optionally refusing files larger than
+    /// `max_bytes` with `TOO_LARGE` before reading their bytes.
+    pub(crate) fn existing_with_limit(
+        &self,
+        target: &Path,
+        api: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<(Vec<u8>, fs::Metadata), VaultError> {
         let meta = fs::symlink_metadata(target).map_err(|e| ioe(e, Some(api)))?;
         if meta.file_type().is_symlink() {
             return Err(error("SECURITY", Some(api)));
@@ -142,6 +163,11 @@ impl Vault {
         }
         if !meta.is_file() {
             return Err(error("INVALID_TARGET", Some(api)));
+        }
+        if let Some(max) = max_bytes {
+            if meta.len() > max {
+                return Err(error("TOO_LARGE", Some(api)));
+            }
         }
         let real = fs::canonicalize(target).map_err(|e| ioe(e, Some(api)))?;
         if !real.starts_with(&self.root) || real == self.root {
@@ -158,6 +184,11 @@ impl Vault {
         let meta = f.metadata().map_err(|e| ioe(e, Some(api)))?;
         if !meta.is_file() {
             return Err(error("INVALID_TARGET", Some(api)));
+        }
+        if let Some(max) = max_bytes {
+            if meta.len() > max {
+                return Err(error("TOO_LARGE", Some(api)));
+            }
         }
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).map_err(|e| ioe(e, Some(api)))?;
@@ -404,7 +435,206 @@ pub(crate) fn mtime(meta: &fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Returns true when `path` begins with a Windows drive prefix like `C:` or `c:`.
+pub(crate) fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validates one `/`-separated path segment against NTFS filename restrictions.
+///
+/// Always compiled so tests verify the rules on every OS; enforced on Windows
+/// create/rename paths.
+pub(crate) fn check_windows_component(segment: &str) -> Result<(), &'static str> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Ok(());
+    }
+    for ch in segment.chars() {
+        let code = ch as u32;
+        if code <= 31 {
+            return Err("Path contains a control character not allowed on Windows");
+        }
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            return Err("Path contains a character not allowed on Windows (< > : \" / \\ | ? *)");
+        }
+    }
+    if segment.ends_with(' ') || segment.ends_with('.') {
+        return Err("Names cannot end with a space or dot on Windows");
+    }
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        );
+    if is_reserved {
+        return Err("Name is reserved by Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9)");
+    }
+    Ok(())
+}
+
+/// Rejects NTFS-invalid characters, trailing spaces/dots, and reserved device
+/// names across every `/`-separated segment of a vault-relative API path.
+#[cfg(windows)]
+pub(crate) fn reject_windows_invalid_path(path: &str) -> Result<(), VaultError> {
+    if has_windows_drive_prefix(path) || path.starts_with('\\') {
+        return Err(error("INVALID_PATH", Some(path)));
+    }
+    for segment in path.split('/') {
+        if let Err(reason) = check_windows_component(segment) {
+            let mut e = error("INVALID_PATH", Some(path));
+            e.message = reason.into();
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// On Windows NTFS, `foo.md` and `Foo.md` refer to the same directory entry, so
+/// `fs::canonicalize` returns the same on-disk casing for both.
+#[cfg(windows)]
+pub(crate) fn is_same_entry_case_only(
+    source: &Path,
+    target: &Path,
+    from_api: &str,
+    to_api: &str,
+) -> bool {
+    if from_api == to_api || !from_api.eq_ignore_ascii_case(to_api) {
+        return false;
+    }
+    match (fs::canonicalize(source), fs::canonicalize(target)) {
+        (Ok(real_src), Ok(real_dst)) => real_src == real_dst,
+        _ => false,
+    }
+}
+
+/// Renames `source` to `target` when both refer to the same entry differing
+/// only in case, by staging through a unique sibling temporary name.
+#[cfg(windows)]
+pub(crate) fn rename_case_only(source: &Path, target: &Path, parent: &Path) -> std::io::Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut temp_path = None;
+    for attempt in 0..32u32 {
+        let candidate = parent.join(format!(".pumice-case-{pid}-{nanos}-{attempt}.tmp"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            temp_path = Some(candidate);
+            break;
+        }
+    }
+    let temp = temp_path.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate temporary name for case-only rename",
+        )
+    })?;
+    fs::rename(source, &temp)?;
+    if let Err(err) = fs::rename(&temp, target) {
+        let _ = fs::rename(&temp, source);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Bounded retry wrapper for `NamedTempFile::persist` on Windows, where AV or
+/// search-indexer scans can briefly hold handles and raise `ERROR_ACCESS_DENIED`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn persist_with_retry(
+    mut temp: tempfile::NamedTempFile,
+    target: &Path,
+) -> Result<fs::File, tempfile::PersistError> {
+    #[cfg(windows)]
+    {
+        for delay_ms in [15u64, 30, 60] {
+            match temp.persist(target) {
+                Ok(file) => return Ok(file),
+                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    temp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    temp.persist(target)
+}
+
+/// Bounded retry wrapper for `NamedTempFile::persist_noclobber` on Windows.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn persist_noclobber_with_retry(
+    mut temp: tempfile::NamedTempFile,
+    target: &Path,
+) -> Result<fs::File, tempfile::PersistError> {
+    #[cfg(windows)]
+    {
+        for delay_ms in [15u64, 30, 60] {
+            match temp.persist_noclobber(target) {
+                Ok(file) => return Ok(file),
+                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    temp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    temp.persist_noclobber(target)
+}
+
 /// Hex SHA-256 of the raw bytes; the note version reported to the UI.
 pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod windows_path_tests {
+    use super::{check_windows_component, has_windows_drive_prefix};
+
+    #[test]
+    fn detects_drive_prefixes() {
+        assert!(has_windows_drive_prefix("C:foo.md"));
+        assert!(has_windows_drive_prefix("d:\\bar.md"));
+        assert!(has_windows_drive_prefix("a:b.md"));
+        assert!(!has_windows_drive_prefix("notes/a.md"));
+        assert!(!has_windows_drive_prefix("1:b.md"));
+        assert!(!has_windows_drive_prefix(":foo.md"));
+    }
+
+    #[test]
+    fn rejects_ntfs_reserved_chars_trailing_space_dot_and_device_names() {
+        for bad in [
+            "a<b.md",
+            "a>b.md",
+            "a:b.md",
+            "a\"b.md",
+            "a/b.md",
+            "a\\b.md",
+            "a|b.md",
+            "a?b.md",
+            "a*b.md",
+            "bad\u{0001}name.md",
+            "bad\tname.md",
+            "trailing ",
+            "trailing.",
+            "CON",
+            "con.md",
+            "PRN.txt",
+            "AUX",
+            "nul.markdown",
+            "COM1",
+            "com9.md",
+            "LPT1.md",
+            "lpt9",
+        ] {
+            assert!(check_windows_component(bad).is_err(), "{bad:?} should fail");
+        }
+        for good in ["note.md", "CON1.md", "COM0.md", "LPT10.md", "console.md", ".hidden", " two words.md", "a.b.md"] {
+            assert!(check_windows_component(good).is_ok(), "{good:?} should pass");
+        }
+    }
 }

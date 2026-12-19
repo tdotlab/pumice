@@ -243,14 +243,21 @@ pub fn normalize_link_target(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if std::path::Path::new(value).is_absolute() {
+    if std::path::Path::new(value).is_absolute()
+        || value.starts_with('/')
+        || value.starts_with('\\')
+        || crate::vault::has_windows_drive_prefix(value)
+    {
         return None;
     }
     let mut value = value;
-    while let Some(rest) = value.strip_prefix("./") {
+    while let Some(rest) = value.strip_prefix("./").or_else(|| value.strip_prefix(".\\")) {
         value = rest;
     }
-    if value.split('/').any(|component| component == "..") {
+    if value
+        .split(|ch| ch == '/' || ch == '\\')
+        .any(|component| component == "..")
+    {
         return None;
     }
     let value = value.split('#').next().unwrap_or("");
@@ -329,8 +336,14 @@ mod tests {
         assert_eq!(normalize_link_target("a/b/").as_deref(), Some("a/b"));
         assert_eq!(normalize_link_target("a/b#x"), Some("a/b".into()));
         assert_eq!(normalize_link_target("../escape.md"), None);
+        assert_eq!(normalize_link_target("..\\escape.md"), None);
         assert_eq!(normalize_link_target("a/../b.md"), None);
+        assert_eq!(normalize_link_target("a\\..\\b.md"), None);
         assert_eq!(normalize_link_target("/etc/passwd"), None);
+        assert_eq!(normalize_link_target("\\etc\\passwd"), None);
+        assert_eq!(normalize_link_target("\\\\server\\share\\note.md"), None);
+        assert_eq!(normalize_link_target("C:foo.md"), None);
+        assert_eq!(normalize_link_target("C:\\vault\\note.md"), None);
         assert_eq!(normalize_link_target("https://x/y.md"), None);
         assert_eq!(normalize_link_target(""), None);
         assert_eq!(normalize_link_target(".md"), None);

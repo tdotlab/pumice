@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adapter;
+mod asset;
 mod bridge;
 
 use std::sync::atomic::Ordering;
@@ -9,6 +10,7 @@ use tauri::Manager;
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol(asset::SCHEME, asset::handle)
         .manage(adapter::Session::default())
         .manage(bridge::Dirty::default())
         .on_window_event(|window, event| {
