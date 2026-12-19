@@ -59,3 +59,43 @@ pub fn vault_write(
 ) -> Value {
     session.write(&path, &content, expected_version)
 }
+
+#[tauri::command]
+pub fn vault_create(session: State<'_, Session>, path: String, content: String) -> Value {
+    session.create(&path, &content)
+}
+
+// `from`/`to` are vault-relative note paths; the core rejects traversal,
+// absolute paths, symlinks and existing targets.
+#[tauri::command]
+pub fn vault_rename(session: State<'_, Session>, from: String, to: String) -> Value {
+    session.rename(&from, &to)
+}
+
+#[tauri::command]
+pub fn vault_move_note(session: State<'_, Session>, from: String, to: String) -> Value {
+    session.move_note(&from, &to)
+}
+
+#[tauri::command]
+pub fn vault_delete_note(session: State<'_, Session>, path: String) -> Value {
+    session.delete_note(&path)
+}
+
+#[tauri::command]
+pub fn vault_create_folder(session: State<'_, Session>, path: String) -> Value {
+    session.create_folder(&path)
+}
+
+#[tauri::command]
+pub fn vault_rename_folder(session: State<'_, Session>, from: String, to: String) -> Value {
+    session.rename_folder(&from, &to)
+}
+
+// `recursive` is explicit at the command boundary: a non-recursive delete only
+// removes empty folders, and the core unlinks symlinks instead of following
+// them when recursion is requested.
+#[tauri::command]
+pub fn vault_delete_folder(session: State<'_, Session>, path: String, recursive: bool) -> Value {
+    session.delete_folder(&path, recursive)
+}
