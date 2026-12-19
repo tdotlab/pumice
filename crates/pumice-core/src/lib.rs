@@ -33,21 +33,41 @@
 //! ```
 
 mod assets;
+mod config;
+mod daily;
 mod error;
 mod folders;
 mod frontmatter;
+mod graph;
 mod links;
+mod markdown_index;
 mod model;
 mod notes;
+mod recovery;
 #[cfg(target_os = "linux")]
 mod safeio;
 mod search;
 mod vault;
 
 pub use assets::{ImageAsset, MAX_IMAGE_BYTES};
+pub use config::{ObsidianHints, ALLOWED_CONFIG_FILES};
+pub use daily::{
+    format_date_tokens, render_template_vars, DailyNoteResult, DEFAULT_DATE_FORMAT,
+    DEFAULT_TIME_FORMAT,
+};
 pub use error::VaultError;
 pub use frontmatter::{normalize_tag, parse_frontmatter, Frontmatter, FrontmatterProperty};
-pub use links::{normalize_link_target, parse_links, Backlink, Link, LinkKind};
-pub use model::{FolderEntry, ListEntry, ListOptions, Note, WriteOptions, WriteResult};
-pub use search::{SearchMatch, SearchQuery};
+pub use graph::{GraphEdge, GraphNode, GraphPayload};
+pub use links::{
+    normalize_link_target, parse_links, Backlink, Link, LinkKind, RenameWithLinksResult,
+};
+pub use markdown_index::{
+    collect_note_tags, extract_inline_tags, parse_outline, slugify_heading, OutlineHeading,
+    TagSummary,
+};
+pub use model::{
+    FolderEntry, ListEntry, ListOptions, ListResult, Note, TrashMode, WriteOptions, WriteResult,
+};
+pub use recovery::DraftRecord;
+pub use search::{QuickSearchHit, SearchMatch, SearchQuery, MAX_REGEX_LEN};
 pub use vault::Vault;

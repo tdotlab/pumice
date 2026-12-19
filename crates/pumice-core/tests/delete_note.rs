@@ -1,4 +1,4 @@
-use pumice_core::Vault;
+use pumice_core::{TrashMode, Vault};
 
 fn assert_error_code(err: pumice_core::VaultError, codes: &[&str]) {
     assert!(
@@ -15,9 +15,12 @@ fn delete_note_removes_only_the_target_file() {
     std::fs::create_dir(dir.path().join("notes")).unwrap();
     std::fs::write(dir.path().join("notes/a.md"), "a").unwrap();
     std::fs::write(dir.path().join("notes/b.md"), "b").unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::VaultTrash);
     vault.delete_note("notes/a.md").unwrap();
     assert!(!dir.path().join("notes/a.md").exists());
+    assert!(dir.path().join(".trash/a.md").exists());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("notes/b.md")).unwrap(),
         "b"
@@ -113,8 +116,9 @@ fn delete_note_handles_hidden_whitespace_unicode_and_non_utf8_content() {
         std::fs::write(dir.path().join("CASE.md"), "upper").unwrap();
         std::fs::write(dir.path().join("case.md"), "lower").unwrap();
     }
-    let vault = Vault::open(dir.path()).unwrap();
-
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
     vault.delete_note(".hidden.md").unwrap();
     vault.delete_note(" a.md").unwrap();
     vault.delete_note("Ünïcode.md").unwrap();
@@ -145,7 +149,9 @@ fn delete_note_does_not_require_read_permission_on_the_file() {
     let path = dir.path().join("locked.md");
     std::fs::write(&path, "secret").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
     vault.delete_note("locked.md").unwrap();
     assert!(!path.exists());
 }
@@ -159,7 +165,9 @@ fn delete_note_reports_eacces_when_directory_is_read_only() {
     std::fs::create_dir(&notes).unwrap();
     std::fs::write(notes.join("a.md"), "x").unwrap();
     std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
     let result = vault.delete_note("notes/a.md");
     // Running as root bypasses permission checks; only assert when the test
     // process is unprivileged enough to see EACCES.

@@ -207,4 +207,111 @@ fn windows_rejects_ntfs_reserved_names_and_handles_case_only_renames() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(actual_names.contains(&"Notes".to_string()), "{actual_names:?}");
+
+    // Reserved names with trailing spaces before a dot are rejected too.
+    assert_eq!(
+        vault.create_note("CON .md", "x").unwrap_err().code,
+        "INVALID_PATH"
+    );
+}
+
+#[test]
+fn save_attachment_allowlist_and_collision_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+
+    let first = vault
+        .save_attachment("attachments", "diagram.png", b"png-1")
+        .unwrap();
+    assert_eq!(first, "attachments/diagram.png");
+    let second = vault
+        .save_attachment("attachments", "diagram.png", b"png-2")
+        .unwrap();
+    assert_eq!(second, "attachments/diagram 1.png");
+    let pdf = vault
+        .save_attachment("attachments", "spec.pdf", b"%PDF-1.4")
+        .unwrap();
+    assert_eq!(pdf, "attachments/spec.pdf");
+
+    assert_eq!(
+        vault
+            .save_attachment("attachments", "evil.svg", b"<svg/>")
+            .unwrap_err()
+            .code,
+        "NOT_ALLOWED"
+    );
+    assert_eq!(
+        vault
+            .save_attachment("attachments", "../escape.png", b"x")
+            .unwrap_err()
+            .code,
+        "INVALID_PATH"
+    );
+    assert_eq!(
+        vault
+            .save_attachment("../outside", "x.png", b"x")
+            .unwrap_err()
+            .code,
+        "SECURITY"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_ntfs_directory_junction_reparse_points() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+    std::fs::write(outside.path().join("secret.png"), b"secret").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let junction = dir.path().join("junc");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction.to_string_lossy(),
+            &outside.path().to_string_lossy(),
+        ])
+        .status()
+        .expect("run cmd mklink /J");
+    assert!(status.success(), "mklink /J failed: {status}");
+
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(pumice_core::TrashMode::Permanent);
+    // Listing skips the junction completely.
+    assert!(vault.list(Default::default()).unwrap().is_empty());
+    // Every read/write/create/rename/delete/image operation rejects it with SECURITY.
+    assert_eq!(vault.read("junc/secret.md").unwrap_err().code, "SECURITY");
+    assert_eq!(
+        vault
+            .write("junc/new.md", "oops", Default::default())
+            .unwrap_err()
+            .code,
+        "SECURITY"
+    );
+    assert_eq!(
+        vault.create_folder("junc/sub").unwrap_err().code,
+        "SECURITY"
+    );
+    assert_eq!(
+        vault.delete_folder("junc", true).unwrap_err().code,
+        "SECURITY"
+    );
+    assert_eq!(
+        vault.delete_note("junc/secret.md").unwrap_err().code,
+        "SECURITY"
+    );
+    assert_eq!(
+        vault.read_image("junc/secret.png").unwrap_err().code,
+        "SECURITY"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("secret.md")).unwrap(),
+        "secret"
+    );
+
+    // Cleanly remove the junction link without deleting `outside`.
+    std::fs::remove_dir(&junction).unwrap();
 }

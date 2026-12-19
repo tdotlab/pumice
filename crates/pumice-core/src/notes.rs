@@ -34,8 +34,8 @@
 //! platforms keep the portable path-based implementation.
 
 use crate::error::{error, ioe, VaultError};
-use crate::model::{Note, WriteOptions, WriteResult};
-use crate::vault::{hash, reject_parent_components, Vault};
+use crate::model::{Note, TrashMode, WriteOptions, WriteResult};
+use crate::vault::{hash, is_symlink_or_reparse, reject_parent_components, Vault};
 
 #[cfg(not(target_os = "linux"))]
 use crate::vault::mtime;
@@ -536,6 +536,7 @@ mod pinned {
             &self,
             path: &str,
             expected_version: Option<&str>,
+            permanent: bool,
         ) -> Result<(), VaultError> {
             let (target, api) = self.resolve(path)?;
             let (dir, name) = parts(self, &target, &api)?;
@@ -560,10 +561,27 @@ mod pinned {
                     ));
                 }
             }
-            // `unlinkat` acts on the pinned directory entry: no path components
-            // are re-walked, so a swapped ancestor cannot redirect the delete.
-            dir.unlink(&name).map_err(|e| ioe(e, Some(&api)))?;
-            dir.sync();
+            let mode = if permanent {
+                TrashMode::Permanent
+            } else {
+                self.trash_mode
+            };
+            match mode {
+                TrashMode::System => {
+                    drop(snap);
+                    self.move_to_system_trash(&target, &api)?;
+                }
+                TrashMode::VaultTrash => {
+                    drop(snap);
+                    self.move_to_vault_trash(&target, &api)?;
+                }
+                TrashMode::Permanent => {
+                    // `unlinkat` acts on the pinned directory entry: no path components
+                    // are re-walked, so a swapped ancestor cannot redirect the delete.
+                    dir.unlink(&name).map_err(|e| ioe(e, Some(&api)))?;
+                    dir.sync();
+                }
+            }
             Ok(())
         }
     }
@@ -727,36 +745,74 @@ impl Vault {
         };
     }
 
-    /// Deletes a single regular Markdown note.
+    /// Removes a single regular Markdown note according to [`Vault::trash_mode`]
+    /// (OS Trash / Recycle Bin by default).
     ///
-    /// Only files are removed: directories return `EISDIR`, symlinks (and
-    /// paths that escape the vault) return `SECURITY`, and missing notes
-    /// return `ENOENT`. Any `..` component is rejected outright. Deletion does
-    /// not require read permission on the note, only write permission on its
-    /// directory, and it never removes anything but the resolved file.
+    /// Only files are removed: directories return `EISDIR`, symlinks/reparse
+    /// points (and paths that escape the vault) return `SECURITY`, and missing
+    /// notes return `ENOENT`. Any `..` component is rejected outright.
     pub fn delete_note(&self, path: &str) -> Result<(), VaultError> {
         reject_parent_components(path)?;
         #[cfg(target_os = "linux")]
         return {
-            self.delete_pinned(path, None)
+            self.delete_pinned(path, None, false)
         };
         #[cfg(not(target_os = "linux"))]
         return {
-            self.delete_note_portable(path)
+            self.delete_note_portable(path, false)
         };
     }
 
-    /// Version-guarded delete: deletes the note only if it still hashes to
-    /// `expected_version`.
+    /// Permanently unlinks a single regular Markdown note (bypassing Trash).
+    ///
+    /// Intended for explicit user-confirmed permanent removal or isolated tests.
+    pub fn delete_note_permanent(&self, path: &str) -> Result<(), VaultError> {
+        reject_parent_components(path)?;
+        #[cfg(target_os = "linux")]
+        return {
+            self.delete_pinned(path, None, true)
+        };
+        #[cfg(not(target_os = "linux"))]
+        return {
+            self.delete_note_portable(path, true)
+        };
+    }
+
+    /// Moves a single regular Markdown note into `<vault>/.trash/` and returns
+    /// its vault-relative destination path.
+    pub fn delete_note_to_vault_trash(&self, path: &str) -> Result<String, VaultError> {
+        reject_parent_components(path)?;
+        let (target, api) = self.resolve(path)?;
+        let parent = target.parent().unwrap();
+        self.checked_parent(parent, &api)?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|e| ioe(e, Some(&api)))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(error("SECURITY", Some(&api)));
+        }
+        if meta.is_dir() {
+            return Err(error("EISDIR", Some(&api)));
+        }
+        if !meta.is_file() {
+            return Err(error("INVALID_TARGET", Some(&api)));
+        }
+        let real = std::fs::canonicalize(&target).map_err(|e| ioe(e, Some(&api)))?;
+        if !real.starts_with(&self.root) || real == self.root {
+            return Err(error("SECURITY", Some(&api)));
+        }
+        self.move_to_vault_trash(&target, &api)
+    }
+
+    /// Version-guarded delete: removes the note according to [`Vault::trash_mode`]
+    /// only if it still hashes to `expected_version`.
     ///
     /// A mismatch, or a file that changed identity between the check and the
-    /// unlink, returns `CONFLICT` with `reason: "modified"` and leaves the note
+    /// removal, returns `CONFLICT` with `reason: "modified"` and leaves the note
     /// in place.
     pub fn delete_note_checked(&self, path: &str, expected_version: &str) -> Result<(), VaultError> {
         reject_parent_components(path)?;
         #[cfg(target_os = "linux")]
         return {
-            self.delete_pinned(path, Some(expected_version))
+            self.delete_pinned(path, Some(expected_version), false)
         };
         #[cfg(not(target_os = "linux"))]
         return {
@@ -770,7 +826,7 @@ impl Vault {
                 e.reason = Some("modified".into());
                 return Err(e);
             }
-            self.delete_note_portable(path)
+            self.delete_note_portable(path, false)
         };
     }
 }
@@ -897,7 +953,7 @@ impl Vault {
             });
         }
         match std::fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if is_symlink_or_reparse(&meta) => {
                 return Err(error("SECURITY", Some(&to_api)))
             }
             Ok(_) => return Err(error("EEXIST", Some(&to_api))),
@@ -915,12 +971,12 @@ impl Vault {
         })
     }
 
-    fn delete_note_portable(&self, path: &str) -> Result<(), VaultError> {
+    fn delete_note_portable(&self, path: &str, permanent: bool) -> Result<(), VaultError> {
         let (target, api) = self.resolve(path)?;
         let parent = target.parent().unwrap();
         let parent_real = self.checked_parent(parent, &api)?;
         let meta = std::fs::symlink_metadata(&target).map_err(|e| ioe(e, Some(&api)))?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(error("SECURITY", Some(&api)));
         }
         if meta.is_dir() {
@@ -933,8 +989,21 @@ impl Vault {
         if !real.starts_with(&self.root) || real == self.root {
             return Err(error("SECURITY", Some(&api)));
         }
-        std::fs::remove_file(&target).map_err(|e| ioe(e, Some(&api)))?;
-        fsync_dir(&parent_real);
+        let mode = if permanent {
+            TrashMode::Permanent
+        } else {
+            self.trash_mode
+        };
+        match mode {
+            TrashMode::System => self.move_to_system_trash(&target, &api)?,
+            TrashMode::VaultTrash => {
+                self.move_to_vault_trash(&target, &api)?;
+            }
+            TrashMode::Permanent => {
+                std::fs::remove_file(&target).map_err(|e| ioe(e, Some(&api)))?;
+                fsync_dir(&parent_real);
+            }
+        }
         Ok(())
     }
 }

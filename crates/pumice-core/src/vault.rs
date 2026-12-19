@@ -1,7 +1,7 @@
 //! Opening a vault, path resolution, listing, and shared filesystem helpers.
 
 use crate::error::{error, ioe, VaultError};
-use crate::model::{ListEntry, ListOptions};
+use crate::model::{ListEntry, ListOptions, ListResult, TrashMode};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
@@ -24,6 +24,7 @@ pub struct Vault {
     #[cfg(target_os = "linux")]
     pub(crate) root_dir: crate::safeio::Dir,
     pub(crate) extensions: Vec<String>,
+    pub(crate) trash_mode: TrashMode,
 }
 
 impl Vault {
@@ -76,13 +77,30 @@ impl Vault {
                 root,
                 root_dir,
                 extensions: default_extensions(),
+                trash_mode: TrashMode::System,
             })
         };
         #[cfg(not(target_os = "linux"))]
         return Ok(Self {
             root,
             extensions: default_extensions(),
+            trash_mode: TrashMode::System,
         });
+    }
+
+    /// Configures how `delete_note` and `delete_folder` remove entries.
+    ///
+    /// Defaults to [`TrashMode::System`] (OS Recycle Bin / Trash). Use
+    /// [`TrashMode::VaultTrash`] for an in-vault `.trash/` folder or
+    /// [`TrashMode::Permanent`] for direct removal in isolated tests.
+    pub fn with_trash_mode(mut self, mode: TrashMode) -> Self {
+        self.trash_mode = mode;
+        self
+    }
+
+    /// Returns the currently configured [`TrashMode`].
+    pub fn trash_mode(&self) -> TrashMode {
+        self.trash_mode
     }
 
     /// Lexically normalizes a vault-relative path to `(relative_path, api_path)`.
@@ -155,7 +173,7 @@ impl Vault {
         max_bytes: Option<u64>,
     ) -> Result<(Vec<u8>, fs::Metadata), VaultError> {
         let meta = fs::symlink_metadata(target).map_err(|e| ioe(e, Some(api)))?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(error("SECURITY", Some(api)));
         }
         if meta.is_dir() {
@@ -197,14 +215,136 @@ impl Vault {
 
     /// Validates that `parent` exists, is real, and is inside the vault.
     ///
-    /// Returns the canonicalized parent. A symlinked parent that escapes the
-    /// vault root is `SECURITY`.
+    /// Returns the canonicalized parent. A symlinked or reparse-point parent
+    /// that escapes the vault root (or any reparse point below the vault root)
+    /// is `SECURITY`.
     pub(crate) fn checked_parent(&self, parent: &Path, api: &str) -> Result<PathBuf, VaultError> {
+        if let Ok(relative) = parent.strip_prefix(&self.root) {
+            let mut cur = self.root.clone();
+            for component in relative.components() {
+                if let Component::Normal(part) = component {
+                    cur.push(part);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| ioe(e, Some(api)))?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(error("SECURITY", Some(api)));
+                    }
+                }
+            }
+        }
         let real = fs::canonicalize(parent).map_err(|e| ioe(e, Some(api)))?;
         if !real.starts_with(&self.root) {
             return Err(error("SECURITY", Some(api)));
         }
         Ok(real)
+    }
+
+    /// Ensures a vault-relative folder exists without following symlinks or
+    /// Windows junctions/reparse points. Empty string resolves to the vault root.
+    pub(crate) fn ensure_dir_safe(&self, folder: &str) -> Result<(PathBuf, String), VaultError> {
+        if folder.is_empty() {
+            return Ok((self.root.clone(), String::new()));
+        }
+        if folder.contains('\0')
+            || Path::new(folder).is_absolute()
+            || folder.starts_with('\\')
+            || has_windows_drive_prefix(folder)
+        {
+            return Err(error("INVALID_PATH", Some(folder)));
+        }
+        reject_parent_components(folder)?;
+        let (relative, api) = self.normalize_relative(folder)?;
+        #[cfg(windows)]
+        reject_windows_invalid_path(&api)?;
+        let mut cur = self.root.clone();
+        for component in relative.components() {
+            if let Component::Normal(part) = component {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(error("SECURITY", Some(&api)));
+                        }
+                        if !meta.is_dir() {
+                            return Err(error("ENOTDIR", Some(&api)));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur).map_err(|err| ioe(err, Some(&api)))?;
+                    }
+                    Err(e) => return Err(ioe(e, Some(&api))),
+                }
+            }
+        }
+        let real = fs::canonicalize(&cur).map_err(|e| ioe(e, Some(&api)))?;
+        if !real.starts_with(&self.root) {
+            return Err(error("SECURITY", Some(&api)));
+        }
+        Ok((cur, api))
+    }
+
+    /// Atomically writes `bytes` to `target` (sibling temp file + sync + replace).
+    pub(crate) fn write_atomic_bytes(
+        &self,
+        target: &Path,
+        api: &str,
+        bytes: &[u8],
+    ) -> Result<(), VaultError> {
+        use std::io::Write;
+        let parent = target
+            .parent()
+            .ok_or_else(|| error("INVALID_PATH", Some(api)))?;
+        self.checked_parent(parent, api)?;
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(error("SECURITY", Some(api)));
+            }
+            if meta.is_dir() {
+                return Err(error("EISDIR", Some(api)));
+            }
+        }
+        let mut temp = self.build_temp(parent, api, 0o600)?;
+        temp.write_all(bytes).map_err(|e| ioe(e, Some(api)))?;
+        temp.as_file().sync_all().map_err(|e| ioe(e, Some(api)))?;
+        #[cfg(target_os = "linux")]
+        temp.persist(target).map_err(|e| ioe(e.error, Some(api)))?;
+        #[cfg(not(target_os = "linux"))]
+        persist_with_retry(temp, target).map_err(|e| ioe(e.error, Some(api)))?;
+        fsync_dir(parent);
+        Ok(())
+    }
+
+    /// Moves `target` into `<vault>/.trash/` with a unique collision suffix and
+    /// returns the vault-relative destination path.
+    pub(crate) fn move_to_vault_trash(
+        &self,
+        target: &Path,
+        api: &str,
+    ) -> Result<String, VaultError> {
+        let (trash_dir, _) = self.ensure_dir_safe(".trash")?;
+        let base_name = target
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| error("INVALID_PATH", Some(api)))?;
+        let candidate = unique_sibling_path(&trash_dir, base_name)?;
+        fs::rename(target, &candidate).map_err(|e| ioe(e, Some(api)))?;
+        fsync_dir(&trash_dir);
+        if let Some(parent) = target.parent() {
+            fsync_dir(parent);
+        }
+        let rel_name = candidate
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(base_name);
+        Ok(format!(".trash/{rel_name}"))
+    }
+
+    /// Removes `target` using the OS Trash (`trash` crate) or `.trash/` fallback.
+    pub(crate) fn move_to_system_trash(&self, target: &Path, api: &str) -> Result<(), VaultError> {
+        trash::delete(target).map_err(|e| {
+            let mut err = error("VAULT_ERROR", Some(api));
+            err.message = format!("Could not move item to Trash: {e}");
+            err
+        })
     }
 
     /// Creates a temporary file next to the target, with the requested mode.
@@ -249,18 +389,28 @@ impl Vault {
 
     /// Lists Markdown notes under the vault root, sorted by path.
     ///
-    /// Hidden entries (leading `.`) are skipped unless requested, symlinks are
-    /// never followed, and a non-UTF-8 filename aborts the listing with
-    /// `INVALID_PATH` rather than returning a lossy alias.
+    /// Hidden entries (leading `.`) are skipped unless requested, symlinks and
+    /// Windows reparse points are never followed, unreadable subdirectories are
+    /// skipped with warnings (available via [`Vault::list_with_warnings`]), and
+    /// non-UTF-8 hidden/non-Markdown files are skipped without blocking listing.
+    /// A non-UTF-8 Markdown filename aborts the listing with `INVALID_PATH`
+    /// rather than returning a lossy alias.
     pub fn list(&self, options: ListOptions) -> Result<Vec<ListEntry>, VaultError> {
+        Ok(self.list_with_warnings(options)?.entries)
+    }
+
+    /// Like [`Vault::list`], also returning non-fatal warnings for skipped
+    /// unreadable subtrees.
+    pub fn list_with_warnings(&self, options: ListOptions) -> Result<ListResult, VaultError> {
         let mut entries = Vec::new();
-        self.walk(&self.root, "", &options, &mut entries, true)?;
+        let mut warnings = Vec::new();
+        self.walk(&self.root, "", &options, &mut entries, &mut warnings, true)?;
         entries.sort_by(|a, b| {
             a.relative_path
                 .encode_utf16()
                 .cmp(b.relative_path.encode_utf16())
         });
-        Ok(entries)
+        Ok(ListResult { entries, warnings })
     }
 
     fn walk(
@@ -269,19 +419,54 @@ impl Vault {
         base: &str,
         options: &ListOptions,
         out: &mut Vec<ListEntry>,
+        warnings: &mut Vec<String>,
         root: bool,
     ) -> Result<(), VaultError> {
         let read = match fs::read_dir(dir) {
             Ok(v) => v,
-            Err(e) => return if root { Err(ioe(e, None)) } else { Ok(()) },
+            Err(e) => {
+                if root {
+                    return Err(ioe(e, None));
+                }
+                warnings.push(format!("Skipped unreadable folder '{base}': {e}"));
+                return Ok(());
+            }
         };
         for entry in read {
-            let entry = entry.map_err(|e| ioe(e, None))?;
-            let name = entry.file_name().into_string().map_err(|_| {
-                let mut e = error("INVALID_PATH", None);
-                e.message = "Vault contains a filename that cannot be represented as UTF-8; listing refused to prevent opening the wrong file".into();
-                e
-            })?;
+            let entry = match entry {
+                Ok(v) => v,
+                Err(e) => {
+                    if root {
+                        return Err(ioe(e, None));
+                    }
+                    warnings.push(format!("Skipped unreadable entry in '{base}': {e}"));
+                    continue;
+                }
+            };
+            let raw_name = entry.file_name();
+            let name = match raw_name.into_string() {
+                Ok(name) => name,
+                Err(raw) => {
+                    // Hidden entries and non-Markdown regular files should not
+                    // block listing the rest of the vault.
+                    let raw_lossy = raw.to_string_lossy();
+                    if !options.include_hidden && raw_lossy.starts_with('.') {
+                        continue;
+                    }
+                    let target = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&target) {
+                        if is_symlink_or_reparse(&meta) {
+                            continue;
+                        }
+                        if meta.is_file() && !self.is_markdown_extension(target.extension()) {
+                            continue;
+                        }
+                    }
+                    let mut e = error("INVALID_PATH", None);
+                    e.message = "Vault contains a filename that cannot be represented as UTF-8; listing refused to prevent opening the wrong file".into();
+                    return Err(e);
+                }
+            };
             if !options.include_hidden && name.starts_with('.') {
                 continue;
             }
@@ -294,14 +479,20 @@ impl Vault {
             let meta = match fs::symlink_metadata(&target) {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(ioe(e, Some(&rel))),
+                Err(e) => {
+                    if root {
+                        return Err(ioe(e, Some(&rel)));
+                    }
+                    warnings.push(format!("Skipped unreadable entry '{rel}': {e}"));
+                    continue;
+                }
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
                 if options.recursive {
-                    self.walk(&target, &rel, options, out, false)?;
+                    self.walk(&target, &rel, options, out, warnings, false)?;
                 }
                 continue;
             }
@@ -358,13 +549,49 @@ pub(crate) fn reject_parent_components(path: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Returns true for symbolic links on all platforms and NTFS reparse points
+/// (including directory junctions) on Windows.
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allocates a non-existing path inside `dir` by appending ` 1`, ` 2`, ...
+/// before the file extension when `filename` already exists.
+pub(crate) fn unique_sibling_path(dir: &Path, filename: &str) -> Result<PathBuf, VaultError> {
+    let first = dir.join(filename);
+    if fs::symlink_metadata(&first).is_err() {
+        return Ok(first);
+    }
+    let (stem, ext) = match filename.rfind('.') {
+        Some(idx) if idx > 0 => (&filename[..idx], &filename[idx..]),
+        _ => (filename, ""),
+    };
+    for n in 1..=1000u32 {
+        let candidate = dir.join(format!("{stem} {n}{ext}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(error("EEXIST", Some(filename)))
+}
+
 /// Classifies an occupied creation target for a precise error code.
 ///
 /// Portable path only; Linux uses the `stat`-based classifier in `notes.rs`.
 #[allow(dead_code)]
 pub(crate) fn occupied_error(meta: &fs::Metadata, api: &str) -> VaultError {
-    let kind = meta.file_type();
-    if kind.is_symlink() {
+    if is_symlink_or_reparse(meta) {
         error("SECURITY", Some(api))
     } else if meta.is_dir() {
         error("EISDIR", Some(api))
@@ -461,7 +688,11 @@ pub(crate) fn check_windows_component(segment: &str) -> Result<(), &'static str>
     if segment.ends_with(' ') || segment.ends_with('.') {
         return Err("Names cannot end with a space or dot on Windows");
     }
-    let stem = segment.split('.').next().unwrap_or(segment);
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     let is_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || matches!(
@@ -623,12 +854,16 @@ mod windows_path_tests {
             "trailing.",
             "CON",
             "con.md",
+            "CON .md",
+            "con  .markdown",
             "PRN.txt",
+            "prn .txt",
             "AUX",
             "nul.markdown",
             "COM1",
             "com9.md",
             "LPT1.md",
+            "LPT1 .md",
             "lpt9",
         ] {
             assert!(check_windows_component(bad).is_err(), "{bad:?} should fail");

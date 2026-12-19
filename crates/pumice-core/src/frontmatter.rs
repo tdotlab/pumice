@@ -1,15 +1,16 @@
 //! Typed frontmatter and tag interface.
 //!
-//! The v1 parser understands the rectangular part of YAML frontmatter that
-//! Pumice actually round-trips: a leading `---` fenced block of flat
-//! `key: value` pairs, plus `tags`/`tag` written inline (`[a, b]`, `a, b`) or
-//! as a `- item` list. Nested mappings, anchors, and multi-line scalars are
-//! intentionally out of scope for this interface; a full YAML parser is a
-//! follow-on card. Unknown keys are preserved verbatim in `properties`.
+//! Parses a leading `---`-fenced YAML block using `yaml-rust2` while preserving
+//! the raw YAML text verbatim in [`Frontmatter::raw`]. Exposes both the
+//! backwards-compatible flat [`Frontmatter::properties`] list and the full
+//! nested representation in [`Frontmatter::structured`], plus normalized
+//! [`Frontmatter::tags`] and [`Frontmatter::aliases`].
 
 use crate::error::VaultError;
 use crate::vault::Vault;
 use serde::Serialize;
+use serde_json::{Map, Value as JsonValue};
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// One flat frontmatter entry, in document order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,14 +25,18 @@ pub struct FrontmatterProperty {
 /// `present` is false when the note does not start with a closed `---` block.
 /// `body_start` is the byte offset of the Markdown body (just after the closing
 /// delimiter line and its newline), so callers can render the body without
-/// re-parsing. `tags` are normalized (see [`normalize_tag`]) and deduplicated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// re-parsing. `raw` keeps the exact verbatim YAML text inside the fences.
+/// `tags` are normalized (see [`normalize_tag`]) and deduplicated.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Frontmatter {
     pub present: bool,
     pub body_start: usize,
+    pub raw: Option<String>,
     pub properties: Vec<FrontmatterProperty>,
     pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub structured: Option<JsonValue>,
 }
 
 impl Default for Frontmatter {
@@ -39,8 +44,11 @@ impl Default for Frontmatter {
         Self {
             present: false,
             body_start: 0,
+            raw: None,
             properties: Vec::new(),
             tags: Vec::new(),
+            aliases: Vec::new(),
+            structured: None,
         }
     }
 }
@@ -88,30 +96,166 @@ pub fn parse_frontmatter(content: &str) -> Frontmatter {
     let Some((block_start, block_end)) = closing else {
         return Frontmatter::default();
     };
+    let raw = &content[first_line_end..block_start];
     let mut frontmatter = Frontmatter {
         present: true,
         body_start: block_end,
+        raw: Some(raw.to_string()),
         ..Default::default()
     };
-    let raw = &content[first_line_end..block_start];
-    parse_properties(raw, &mut frontmatter);
+
+    // Preserve exact line-based flat properties (keeps backwards compatibility
+    // with existing display strings like "[A, B]" and tolerates loose YAML).
+    parse_properties_fallback(raw, &mut frontmatter);
+
+    // Upgrade tags, aliases, and `structured` with proper YAML 1.2 parsing.
+    if let Ok(docs) = YamlLoader::load_from_str(raw) {
+        if let Some(Yaml::Hash(map)) = docs.into_iter().next() {
+            let mut json_map = Map::new();
+            let mut yaml_tags: Vec<String> = Vec::new();
+            let mut seen_tags: Vec<String> = Vec::new();
+            let mut aliases: Vec<String> = Vec::new();
+            let mut seen_aliases: Vec<String> = Vec::new();
+
+            for (k, v) in map {
+                let key = yaml_key_to_string(&k);
+                let lower = key.to_ascii_lowercase();
+                if lower == "tags" || lower == "tag" {
+                    collect_yaml_strings(&v, true, true, &mut yaml_tags, &mut seen_tags);
+                } else if lower == "aliases" || lower == "alias" {
+                    collect_yaml_strings(&v, false, true, &mut aliases, &mut seen_aliases);
+                }
+                json_map.insert(key, yaml_to_json(v));
+            }
+            if !yaml_tags.is_empty() {
+                frontmatter.tags = yaml_tags;
+            }
+            if !aliases.is_empty() {
+                frontmatter.aliases = aliases;
+            }
+            frontmatter.structured = Some(JsonValue::Object(json_map));
+        }
+    }
     frontmatter
 }
 
-fn parse_properties(raw: &str, frontmatter: &mut Frontmatter) {
+fn yaml_key_to_string(key: &Yaml) -> String {
+    match key {
+        Yaml::String(s) => s.clone(),
+        Yaml::Integer(i) => i.to_string(),
+        Yaml::Real(r) => r.clone(),
+        Yaml::Boolean(b) => b.to_string(),
+        Yaml::Null => "null".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn yaml_to_json(value: Yaml) -> JsonValue {
+    match value {
+        Yaml::Real(r) => r
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::String(r)),
+        Yaml::Integer(i) => JsonValue::Number(i.into()),
+        Yaml::String(s) => JsonValue::String(s),
+        Yaml::Boolean(b) => JsonValue::Bool(b),
+        Yaml::Array(items) => JsonValue::Array(items.into_iter().map(yaml_to_json).collect()),
+        Yaml::Hash(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(yaml_key_to_string(&k), yaml_to_json(v));
+            }
+            JsonValue::Object(out)
+        }
+        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => JsonValue::Null,
+    }
+}
+
+fn collect_yaml_strings(
+    value: &Yaml,
+    as_tags: bool,
+    split_scalar: bool,
+    out: &mut Vec<String>,
+    seen: &mut Vec<String>,
+) {
+    match value {
+        Yaml::Array(items) => {
+            for item in items {
+                collect_yaml_strings(item, as_tags, false, out, seen);
+            }
+        }
+        Yaml::String(s) => {
+            if as_tags {
+                if split_scalar {
+                    for candidate in split_tag_value(s) {
+                        push_tag(out, seen, candidate);
+                    }
+                } else {
+                    push_tag(out, seen, s);
+                }
+            } else {
+                let iter: Vec<&str> = if split_scalar {
+                    s.split(',').collect()
+                } else {
+                    vec![s.as_str()]
+                };
+                for candidate in iter {
+                    let trimmed = candidate.trim();
+                    if !trimmed.is_empty() && !seen.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                    {
+                        seen.push(trimmed.to_string());
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        Yaml::Integer(i) => {
+            let s = i.to_string();
+            if as_tags {
+                push_tag(out, seen, &s);
+            } else if !seen.contains(&s) {
+                seen.push(s.clone());
+                out.push(s);
+            }
+        }
+        Yaml::Boolean(b) if !as_tags => {
+            let s = b.to_string();
+            if !seen.contains(&s) {
+                seen.push(s.clone());
+                out.push(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_properties_fallback(raw: &str, frontmatter: &mut Frontmatter) {
     let mut seen_tags: Vec<String> = Vec::new();
-    let mut pending_tag_list = false;
+    let mut seen_aliases: Vec<String> = Vec::new();
+    let mut pending_list: Option<&str> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if pending_tag_list {
+        if let Some(kind) = pending_list {
             if let Some(item) = trimmed.strip_prefix("- ") {
-                push_tag(&mut frontmatter.tags, &mut seen_tags, item);
+                if kind == "tags" {
+                    push_tag(&mut frontmatter.tags, &mut seen_tags, item);
+                } else {
+                    let cleaned = strip_quotes(item).trim();
+                    if !cleaned.is_empty()
+                        && !seen_aliases.iter().any(|x| x.eq_ignore_ascii_case(cleaned))
+                    {
+                        seen_aliases.push(cleaned.to_string());
+                        frontmatter.aliases.push(cleaned.to_string());
+                    }
+                }
                 continue;
             }
-            pending_tag_list = false;
+            pending_list = None;
         }
         let Some((key, value)) = trimmed.split_once(':') else {
             continue;
@@ -128,10 +272,29 @@ fn parse_properties(raw: &str, frontmatter: &mut Frontmatter) {
         let lower = key.to_ascii_lowercase();
         if lower == "tags" || lower == "tag" {
             if value.is_empty() {
-                pending_tag_list = true;
+                pending_list = Some("tags");
             } else {
                 for candidate in split_tag_value(value) {
                     push_tag(&mut frontmatter.tags, &mut seen_tags, candidate);
+                }
+            }
+        } else if lower == "aliases" || lower == "alias" {
+            if value.is_empty() {
+                pending_list = Some("aliases");
+            } else {
+                let inner = strip_quotes(value.trim());
+                let inner = inner
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .unwrap_or(inner);
+                for candidate in inner.split(',') {
+                    let cleaned = strip_quotes(candidate).trim();
+                    if !cleaned.is_empty()
+                        && !seen_aliases.iter().any(|x| x.eq_ignore_ascii_case(cleaned))
+                    {
+                        seen_aliases.push(cleaned.to_string());
+                        frontmatter.aliases.push(cleaned.to_string());
+                    }
                 }
             }
         }

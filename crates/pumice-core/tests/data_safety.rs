@@ -9,7 +9,7 @@
 
 #![cfg(unix)]
 
-use pumice_core::{Vault, VaultError, WriteOptions};
+use pumice_core::{TrashMode, Vault, VaultError, WriteOptions};
 use std::sync::{Arc, Barrier};
 
 fn assert_code(err: VaultError, codes: &[&str]) {
@@ -31,7 +31,9 @@ fn no_temp_files(dir: &std::path::Path) -> bool {
 
 fn new_vault() -> (tempfile::TempDir, Vault) {
     let dir = tempfile::tempdir().unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
     (dir, vault)
 }
 
@@ -291,7 +293,9 @@ fn concurrent_rename_and_delete_leave_a_consistent_state() {
         let delete_dir = dir.path().to_path_buf();
         let delete_barrier = barrier.clone();
         let delete = std::thread::spawn(move || {
-            let vault = Vault::open(&delete_dir).unwrap();
+            let vault = Vault::open(&delete_dir)
+                .unwrap()
+                .with_trash_mode(TrashMode::Permanent);
             delete_barrier.wait();
             vault.delete_note("note.md").is_ok()
         });

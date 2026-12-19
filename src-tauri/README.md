@@ -2,21 +2,59 @@
 
 The native process owns a single vault session and the only filesystem access. Commands return serializable result envelopes (`{ok:true,...}` or `{ok:false,error:{code,message,path,reason}}`); cancelling the native folder picker returns `{ok:false,canceled:true}`. All vault operations report `NO_VAULT` until a vault session exists.
 
-Registered Tauri commands (17):
+## Registered Tauri commands (33)
 
-- **Vault & notes:** `vault_open` (native folder picker), `vault_list`, `vault_read`, `vault_stat`, `vault_write`, `vault_create`, `vault_rename`, `vault_move_note`, `vault_delete_note`
-- **Folders:** `vault_create_folder`, `vault_rename_folder`, `vault_delete_folder` (explicit `recursive` flag)
-- **Search, links & properties:** `vault_search` (`{text, caseSensitive, maxResults}`), `vault_links`, `vault_backlinks`, `vault_frontmatter`
-- **Close guard state:** `set_dirty`
+| Category | Command | Arguments | Success Payload |
+| --- | --- | --- | --- |
+| Vault | `vault_open` | *(native picker)* | `{ok:true, vault:{root, name, files, warnings}}` |
+| Vault | `vault_close` | — | `{ok:true, closed:true}` (stops FS watcher) |
+| Vault | `vault_list` | — | `{ok:true, files, warnings}` |
+| Notes | `vault_read` | `{path}` | `{ok:true, note:{path, name, content, version, size, mtimeMs}}` |
+| Notes | `vault_stat` | `{path}` | `{ok:true, note:{path, name, version, size, mtimeMs} \| null}` |
+| Notes | `vault_write` | `{path, content, expectedVersion}` | `{ok:true, note:{path, name, version, size, mtimeMs}}` |
+| Notes | `vault_create` | `{path, content}` | `{ok:true, note:{path, name, version, size, mtimeMs}}` |
+| Notes | `vault_rename` | `{from, to, updateLinks?}` | `{ok:true, note, updatedNotes?, updatedLinks?}` |
+| Notes | `vault_move_note` | `{from, to, updateLinks?}` | `{ok:true, note, updatedNotes?, updatedLinks?}` |
+| Notes | `vault_delete_note` | `{path}` | `{ok:true, deleted:true, trashed:boolean}` (OS Trash by default) |
+| Folders | `vault_create_folder` | `{path}` | `{ok:true, folder:{path, name}}` |
+| Folders | `vault_rename_folder` | `{from, to, updateLinks?}` | `{ok:true, folder:{path, name}, updatedNotes?, updatedLinks?}` |
+| Folders | `vault_delete_folder` | `{path, recursive}` | `{ok:true, deleted:true, trashed:boolean, recursive}` (OS Trash by default) |
+| Search | `vault_search` | `{query:{text, caseSensitive?, regex?, pathFilter?, tagFilter?, maxResults?}}` | `{ok:true, matches:[{relativePath, lineNumber, column, line, snippet, start, end}]}` |
+| Search | `vault_quick_search` | `{query, maxResults?}` | `{ok:true, hits:[{relativePath, title, matchedAlias, score}]}` |
+| Links & Graph | `vault_links` | `{path}` | `{ok:true, links:[{kind, target, heading, block, text, embed, line}]}` |
+| Links & Graph | `vault_backlinks` | `{path}` | `{ok:true, backlinks:[{relativePath, line, text, snippet, embed}]}` |
+| Links & Graph | `vault_graph` | `{center?, depth?, includeUnresolved?}` | `{ok:true, graph:{nodes, edges}}` |
+| Metadata | `vault_frontmatter` | `{path}` | `{ok:true, frontmatter:{present, bodyStart, raw, properties, tags, aliases, structured}}` |
+| Metadata | `vault_list_tags` | — | `{ok:true, tags:[{tag, count, notes}]}` |
+| Metadata | `vault_note_outline` | `{path}` | `{ok:true, headings:[{level, text, slug, line}]}` |
+| Config | `vault_read_config` | `{name}` (`settings.json` / `bookmarks.json` / `hotkeys.json` / `workspace.json`) | `{ok:true, name, data:unknown \| null}` |
+| Config | `vault_write_config` | `{name, data}` | `{ok:true, name}` |
+| Config | `vault_read_obsidian_hints` | — | `{ok:true, hints:{present, attachmentFolderPath, dailyNotesFolder, dailyNotesFormat, templatesFolder}}` (read-only) |
+| Recovery | `vault_save_draft` | `{path, content, baseVersion?}` | `{ok:true, draft:{path, content, baseVersion, savedAtMs}}` |
+| Recovery | `vault_load_draft` | `{path}` | `{ok:true, draft:DraftRecord \| null}` |
+| Recovery | `vault_clear_draft` | `{path}` | `{ok:true, cleared:boolean}` |
+| Recovery | `vault_list_drafts` | — | `{ok:true, drafts:DraftRecord[]}` |
+| Attachments | `vault_save_attachment` | `{folder, filename, data:number[]}` | `{ok:true, path}` (raster images + PDF only, collision-suffixed) |
+| Daily & Templates | `vault_ensure_daily_note` | `{folder, dateFormat?, dateOverride?, templatePath?}` | `{ok:true, daily:{path, created, note}}` |
+| Daily & Templates | `vault_list_templates` | `{folder}` | `{ok:true, templates:ListFile[]}` |
+| Daily & Templates | `vault_read_template` | `{path, title?, dateFormat?, timeFormat?}` | `{ok:true, content}` |
+| Close guard | `set_dirty` | `{dirty}` | `void` |
 
-Reads and writes use a vault-relative `path`; `vault_write` additionally requires `content` and `expectedVersion`. A string performs a checked save and explicit `null` requests a confirmed unchecked overwrite. Omission is rejected, never interpreted as an overwrite. `vault_stat` returns `{ok:true,note:null}` only when the note has been removed.
+## Live filesystem watcher event
 
-`vault_create` takes `{path, content}` and returns `{ok:true,note:{path,name,version,size,mtimeMs}}`; it never replaces an existing target (`EEXIST`/`EISDIR`/`SECURITY`). `vault_rename` and `vault_move_note` take `{from, to}` and return the same note shape for the destination; a missing source is `ENOENT`, an existing destination `EEXIST`, and paths with `..`, symlinks, or non-Markdown extensions are refused. On Windows, NTFS reserved characters (`< > : " / \ | ? *`), control characters, trailing spaces/dots, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`) are rejected with `INVALID_PATH` on create/rename, and case-only renames (`foo.md` -> `Foo.md`) use a two-step temporary rename.
+- Event name: `pumice://vault-changed`
+- Payload: `{ paths: string[], rescan: boolean }`
+- Debounced (300 ms); ignores `.git`, `.pumice`, `.obsidian`, `.trash`, and temp/swap files (`.tmp`, `.swp`, `.swo`, `.swx`, `~`, `.#...`, `~$...`, `.part`, `.crdownload`). Cleanly shuts down when `vault_close` is called or a different vault is opened.
 
-The frontend installs its close listener before enabling vault access. Native close requests are blocked by default; the listener checks dirty/saving state and uses an in-document asynchronous confirmation before destroying the window. The frontend does not report clean state via `set_dirty`, so the native guard remains fail-closed. The `core:window:allow-destroy` capability permits the listener to finish a clean or confirmed close. Crashes and forced termination cannot preserve unsaved drafts.
+## Safety & platform guarantees
 
-No filesystem, shell, or frontend dialog plugin permission is granted. Folder selection happens in native Rust; close confirmation is provided by the frontend's webview dialog. The CSP allows only bundled assets and Tauri IPC.
+- Reads and writes use a vault-relative `path`; `vault_write` requires `content` and `expectedVersion` (string = checked save, explicit `null` = confirmed unchecked overwrite, omission rejected). `vault_stat` returns `{ok:true,note:null}` only when removed.
+- `vault_create` never replaces an existing target (`EEXIST`/`EISDIR`/`SECURITY`). `vault_rename`, `vault_move_note`, and `vault_rename_folder` support optional `updateLinks: true` to rewrite wikilinks, embeds, and Markdown links across the vault while skipping fenced/inline code blocks and preserving original line endings (`CRLF`/`LF`).
+- `vault_delete_note` and `vault_delete_folder` move items to the OS Trash / Recycle Bin (`trash` crate, MIT) by default. The Rust core also provides `TrashMode::VaultTrash` (`.trash/`) and `delete_note_permanent` / `delete_folder_permanent` helpers so automated tests never pollute the real Recycle Bin.
+- Symlinks and Windows NTFS reparse points / directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) are refused with `SECURITY`. On Windows, NTFS reserved characters (`< > : " / \ | ? *`), control characters, trailing spaces/dots, and reserved device names (including trailing spaces before dots like `CON .md`) are rejected with `INVALID_PATH`, and case-only renames (`foo.md` -> `Foo.md`) use a two-step temporary rename.
+- Non-fatal unreadable subtree errors are returned in `warnings` rather than silently omitted; non-UTF-8 hidden and non-Markdown regular files are skipped during listing without blocking the rest of the vault.
+- Config state lives strictly in `<vault>/.pumice/`; `.obsidian/` is never mutated (only inspected read-only via `vault_read_obsidian_hints`). Unsaved draft recovery journals live in `<vault>/.pumice/recovery/` keyed by SHA-256 of the normalized path.
+- Preview images use the `pumice-image:` custom protocol (`asset.rs`), serving raster formats (`png`/`jpeg`/`gif`/`webp`/`avif`/`bmp`/`ico`, SVG excluded) capped at 25 MiB with `X-Content-Type-Options: nosniff`.
+- Native close requests are blocked by default until confirmed by the frontend close guard (`core:window:allow-destroy`). No frontend filesystem, shell, or dialog plugin permission is granted.
 
-Preview images use a separate `pumice-image:` custom protocol registered in `main.rs`. The renderer only ever sends a sanitised vault-relative path; `asset.rs` resolves it against the currently open vault and refuses absolute paths, backslash-rooted/drive-relative paths, traversal, symlink leaves or escapes, and non-raster extensions. It serves png/jpeg/gif/webp/avif/bmp/ico with the matching content type, caps responses at 25 MiB, sets `X-Content-Type-Options: nosniff`, and never fetches a network URL. SVG is excluded because it can carry script. The CSP's `img-src` therefore adds only `pumice-image:` and `http://pumice-image.localhost` (the Windows spelling) to `'self' data:`.
-
-Run `cargo tauri dev` with Tauri CLI installed, or build the frontend then `cargo run --release --features custom-protocol --manifest-path src-tauri/Cargo.toml`; Linux requires the Tauri system dependencies (GTK 3, WebKitGTK 4.1, pkg-config, and a C toolchain). Bundling is disabled until application icons/package metadata are supplied.
+Run `cargo tauri dev` with Tauri CLI installed, or build the frontend then `cargo run --release --features custom-protocol --manifest-path src-tauri/Cargo.toml`; Linux requires GTK 3, WebKitGTK 4.1, pkg-config, and a C toolchain. Bundling is disabled until application icons/package metadata are supplied.

@@ -1,4 +1,4 @@
-use pumice_core::Vault;
+use pumice_core::{TrashMode, Vault};
 
 fn assert_error_code(err: pumice_core::VaultError, codes: &[&str]) {
     assert!(
@@ -213,10 +213,13 @@ fn delete_folder_requires_empty_directory_unless_recursive() {
     std::fs::create_dir_all(dir.path().join("empty")).unwrap();
     std::fs::create_dir_all(dir.path().join("busy/nested")).unwrap();
     std::fs::write(dir.path().join("busy/nested/note.md"), "x").unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::VaultTrash);
 
     vault.delete_folder("empty", false).unwrap();
     assert!(!dir.path().join("empty").exists());
+    assert!(dir.path().join(".trash/empty").is_dir());
 
     assert_error_code(
         vault.delete_folder("busy", false).unwrap_err(),
@@ -241,7 +244,9 @@ fn delete_folder_recursive_removes_whole_tree() {
     std::fs::create_dir_all(dir.path().join("tree/a/b")).unwrap();
     std::fs::write(dir.path().join("tree/a/b/deep.md"), "x").unwrap();
     std::fs::write(dir.path().join("tree/root.md"), "x").unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
     vault.delete_folder("tree", true).unwrap();
     assert!(!dir.path().join("tree").exists());
     assert!(vault.list(Default::default()).unwrap().is_empty());
@@ -279,7 +284,9 @@ fn delete_folder_unlinks_symlinks_without_following_them() {
     )
     .unwrap();
     symlink(outside.path(), dir.path().join("top-link")).unwrap();
-    let vault = Vault::open(dir.path()).unwrap();
+    let vault = Vault::open(dir.path())
+        .unwrap()
+        .with_trash_mode(TrashMode::Permanent);
 
     assert_error_code(
         vault.delete_folder("top-link", true).unwrap_err(),
