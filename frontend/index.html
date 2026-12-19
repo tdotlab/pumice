@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light" data-theme-mode="system">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,31 +8,68 @@
   </head>
   <body>
     <div class="app-shell" data-testid="app-shell">
-      <header class="topbar" role="banner">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">P</span>
-          <span class="brand-copy">
-            <span class="brand-name">Pumice</span>
-            <span class="brand-tagline">Plain Markdown vaults</span>
-          </span>
-        </div>
-        <span class="app-version" data-testid="app-version"></span>
-      </header>
+      <div class="workspace" data-testid="workspace">
+        <!-- Left icon rail (40px) -->
+        <nav class="icon-rail" data-testid="icon-rail" aria-label="Workspace views">
+          <div class="rail-brand" title="Pumice">
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 32 32" fill="none" class="pumice-logo" aria-hidden="true">
+              <path d="M7.2 10.6C8.8 6.9 13.4 5 17.8 5.4c4.9.5 8.9 3.6 9.6 8.3.7 4.4-1.3 9.7-5.4 11.7-4.4 2.1-10.6 1.5-14-1.9-3.1-3.1-2.5-8.9-.8-12.9Z" fill="var(--brand-stone, #d9cfc0)" stroke="var(--brand-outline, #2f6b6e)" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M6.4 17.6c3.8 1.6 8.2 1.8 12.6.9 3-.6 5.9-1.7 8.4-3.1-.5 4.2-2.6 8.1-6.2 9.7-4.2 1.9-10 1.3-13.2-1.8-1.4-1.4-1.9-3.5-1.6-5.7Z" fill="var(--brand-strata, #2f6b6e)" opacity="0.22" />
+              <ellipse cx="13.2" cy="11.8" rx="2.3" ry="1.65" transform="rotate(-14 13.2 11.8)" fill="var(--brand-pore, #2f6b6e)" opacity="0.82" />
+              <ellipse cx="20.4" cy="14.2" rx="1.65" ry="1.3" transform="rotate(18 20.4 14.2)" fill="var(--brand-pore, #2f6b6e)" opacity="0.62" />
+              <ellipse cx="13.8" cy="20.4" rx="1.45" ry="1.05" transform="rotate(-8 13.8 20.4)" fill="var(--brand-pore, #2f6b6e)" opacity="0.5" />
+            </svg>
+          </div>
 
-      <div class="workspace">
+          <div class="rail-group">
+            <button class="rail-btn is-active" type="button" data-testid="rail-files-button" data-rail-pane="files" aria-label="Files" aria-pressed="true" title="Files">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg>
+            </button>
+            <button class="rail-btn" type="button" data-testid="rail-search-button" data-rail-pane="search" aria-label="Search vault" aria-pressed="false" title="Search vault (Ctrl+Shift+F)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+            </button>
+            <button class="rail-btn" type="button" data-testid="rail-tags-button" data-rail-pane="tags" aria-label="Tags" aria-pressed="false" title="Tags">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.6 3.6H5.2A1.6 1.6 0 0 0 3.6 5.2v7.4c0 .4.2.8.5 1.1l6.2 6.2a1.6 1.6 0 0 0 2.2 0l7.4-7.4a1.6 1.6 0 0 0 0-2.2l-6.2-6.2a1.6 1.6 0 0 0-1.1-.5Z"/><circle cx="8.2" cy="8.2" r="1.2" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <button class="rail-btn" type="button" data-testid="rail-bookmarks-button" data-rail-pane="bookmarks" aria-label="Bookmarks" aria-pressed="false" title="Bookmarks">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4.5a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5V20l-5.5-3.4L6.5 20V4.5Z"/></svg>
+            </button>
+            <button class="rail-btn" type="button" data-testid="rail-graph-button" aria-label="Open vault graph" title="Vault graph">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="2.2"/><circle cx="17.5" cy="6.5" r="2.2"/><circle cx="17.5" cy="17.5" r="2.2"/><path d="M8 11 15.5 7.5"/><path d="m8 13 7.5 3.5"/><path d="M17.5 8.7v6.6"/></svg>
+            </button>
+          </div>
+
+          <div class="rail-group rail-bottom">
+            <button class="rail-btn" type="button" data-testid="rail-toggle-sidebar" aria-label="Toggle sidebar" aria-pressed="true" title="Toggle sidebar (Ctrl+\)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></svg>
+            </button>
+            <button class="rail-btn" type="button" data-testid="rail-settings-button" aria-label="Settings" title="Settings (Ctrl+,)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+            </button>
+          </div>
+        </nav>
+
+        <!-- Left sidebar: Vault header, Search, Files, Tags, Bookmarks -->
         <aside class="sidebar" data-testid="sidebar" aria-label="Vault">
           <div class="sidebar-header">
-            <p class="eyebrow">Vault</p>
-            <h1 class="vault-title" data-testid="vault-title" tabindex="0">No vault open</h1>
-            <div class="sidebar-actions">
-              <button class="button button-primary" type="button" data-testid="open-vault-button">
+            <div class="sidebar-title-row">
+              <div class="vault-heading">
+                <p class="eyebrow">Pumice Vault</p>
+                <h1 class="vault-title" data-testid="vault-title" tabindex="0">No vault open</h1>
+              </div>
+              <button class="button button-primary sidebar-open-btn" type="button" data-testid="open-vault-button">
                 Open vault…
               </button>
+            </div>
+            <div class="sidebar-actions">
               <button class="button button-quiet" type="button" data-testid="new-note-button" disabled>
                 New note
               </button>
               <button class="button button-quiet" type="button" data-testid="new-folder-button" disabled>
                 New folder
+              </button>
+              <button class="icon-btn" type="button" data-testid="collapse-all-button" aria-label="Collapse all folders" title="Collapse all folders" disabled>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 10 4-4 4 4"/><path d="m8 14 4 4 4-4"/></svg>
               </button>
             </div>
           </div>
@@ -47,7 +84,7 @@
                 type="search"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="Literal text…"
+                placeholder="Search notes…"
               />
               <button class="button button-quiet search-submit" type="submit" data-testid="search-button">
                 Find
@@ -68,11 +105,23 @@
             <ul class="file-items" data-testid="file-items"></ul>
           </nav>
 
+          <section class="sidebar-pane" data-testid="tags-pane" aria-label="Tags" hidden></section>
+          <section class="sidebar-pane" data-testid="bookmarks-pane" aria-label="Bookmarks" hidden></section>
+
           <p class="sidebar-footnote">Local files only. Nothing leaves this machine.</p>
         </aside>
 
-        <!-- Right-click or Shift+F10 on a vault row opens this menu. Entries are
-             built by the vault controller; nothing here is demo data. -->
+        <!-- Drag handle: left sidebar width -->
+        <div
+          class="pane-resizer"
+          data-testid="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize left sidebar"
+          tabindex="0"
+        ></div>
+
+        <!-- Right-click or Shift+F10 on a vault row opens this menu. -->
         <div
           class="file-menu"
           data-testid="file-menu"
@@ -81,11 +130,16 @@
           hidden
         ></div>
 
+        <!-- Center workspace: Tabs, Note Toolbar, Conflict Banner, Editor/Preview -->
         <main class="editor" data-testid="editor" aria-label="Editor">
+          <div class="tab-bar" data-testid="tab-bar" role="region" aria-label="Open note tabs"></div>
+
           <div class="editor-toolbar">
             <div class="document-heading">
+              <span class="note-breadcrumbs" data-testid="note-breadcrumbs" aria-label="Path"></span>
               <span class="document-title" data-testid="document-title">Nothing open</span>
               <span class="document-hint">Markdown</span>
+              <span class="note-dirty" data-testid="note-dirty" hidden>Unsaved</span>
             </div>
             <div class="editor-actions">
               <div class="view-modes" role="group" aria-label="Editor view">
@@ -99,7 +153,6 @@
                   Preview
                 </button>
               </div>
-              <span class="note-dirty" data-testid="note-dirty" hidden>Unsaved</span>
               <button class="button button-quiet" type="button" data-testid="rename-note-button" disabled>
                 Rename
               </button>
@@ -115,6 +168,16 @@
               <button class="button button-primary" type="button" data-testid="save-note-button" disabled>
                 Save
               </button>
+              <button
+                class="icon-btn"
+                type="button"
+                data-testid="toggle-inspector-button"
+                aria-label="Toggle inspector"
+                aria-pressed="true"
+                title="Toggle inspector"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/></svg>
+              </button>
             </div>
           </div>
 
@@ -125,6 +188,9 @@
                 <button class="button button-quiet" type="button" data-testid="banner-reload-button">
                   Reload from disk
                 </button>
+                <button class="button button-quiet" type="button" data-testid="banner-save-copy-button" hidden>
+                  Save as copy
+                </button>
                 <button class="button button-warning" type="button" data-testid="banner-overwrite-button" hidden>
                   Overwrite with my version
                 </button>
@@ -132,16 +198,30 @@
             </div>
 
             <div class="empty-state" data-testid="editor-empty">
+              <div class="empty-brand-mark" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 32 32" fill="none" class="pumice-logo">
+                  <path d="M7.2 10.6C8.8 6.9 13.4 5 17.8 5.4c4.9.5 8.9 3.6 9.6 8.3.7 4.4-1.3 9.7-5.4 11.7-4.4 2.1-10.6 1.5-14-1.9-3.1-3.1-2.5-8.9-.8-12.9Z" fill="var(--brand-stone, #d9cfc0)" stroke="var(--brand-outline, #2f6b6e)" stroke-width="1.5" stroke-linejoin="round" />
+                  <path d="M6.4 17.6c3.8 1.6 8.2 1.8 12.6.9 3-.6 5.9-1.7 8.4-3.1-.5 4.2-2.6 8.1-6.2 9.7-4.2 1.9-10 1.3-13.2-1.8-1.4-1.4-1.9-3.5-1.6-5.7Z" fill="var(--brand-strata, #2f6b6e)" opacity="0.22" />
+                  <ellipse cx="13.2" cy="11.8" rx="2.3" ry="1.65" transform="rotate(-14 13.2 11.8)" fill="var(--brand-pore, #2f6b6e)" opacity="0.82" />
+                  <ellipse cx="20.4" cy="14.2" rx="1.65" ry="1.3" transform="rotate(18 20.4 14.2)" fill="var(--brand-pore, #2f6b6e)" opacity="0.62" />
+                  <ellipse cx="13.8" cy="20.4" rx="1.45" ry="1.05" transform="rotate(-8 13.8 20.4)" fill="var(--brand-pore, #2f6b6e)" opacity="0.5" />
+                </svg>
+              </div>
               <span class="empty-kicker">Pumice</span>
               <h2>Your notes, still yours.</h2>
               <p>
-                Open a vault, pick a Markdown note and edit it here. Saves are atomic:
-                a failure leaves the previous version on disk.
+                Open a local vault, choose a Markdown note, and write without clutter.
+                Every save is atomic: a failure leaves the previous file untouched.
               </p>
               <p class="empty-detail">
-                If another program changes the note, Pumice refuses to overwrite it
-                and asks you what to do.
+                If another program changes a note on disk, Pumice pauses and asks
+                before overwriting anything.
               </p>
+              <div class="empty-shortcuts">
+                <span><kbd>Ctrl+O</kbd> Quick switcher</span>
+                <span><kbd>Ctrl+P</kbd> Command palette</span>
+                <span><kbd>Ctrl+S</kbd> Save</span>
+              </div>
             </div>
 
             <textarea
@@ -160,41 +240,110 @@
               tabindex="0"
               hidden
             ></article>
+
+            <div class="split-pane-host" data-testid="split-pane-host" hidden></div>
           </section>
+        </main>
+
+        <!-- Drag handle: right inspector width -->
+        <div
+          class="pane-resizer"
+          data-testid="inspector-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize inspector"
+          tabindex="0"
+        ></div>
+
+        <!-- Right inspector: Outline, Properties, Links, Backlinks, Local Graph -->
+        <aside class="right-inspector" data-testid="right-inspector" aria-label="Note inspector">
+          <div class="inspector-tabs" data-testid="inspector-tabs" role="tablist" aria-label="Inspector sections">
+            <button class="inspector-tab is-active" type="button" role="tab" data-inspector-tab="outline" aria-selected="true" title="Outline">
+              Outline
+            </button>
+            <button class="inspector-tab" type="button" role="tab" data-inspector-tab="properties" aria-selected="false" title="Properties">
+              Props
+            </button>
+            <button class="inspector-tab" type="button" role="tab" data-inspector-tab="links" aria-selected="false" title="Outgoing links">
+              Links
+            </button>
+            <button class="inspector-tab" type="button" role="tab" data-inspector-tab="backlinks" aria-selected="false" title="Backlinks">
+              Back
+            </button>
+            <button class="inspector-tab" type="button" role="tab" data-inspector-tab="graph" aria-selected="false" title="Local graph">
+              Graph
+            </button>
+          </div>
 
           <section class="note-context" data-testid="note-context" aria-label="Note details" hidden>
-            <div class="note-context-panel" data-testid="frontmatter-panel">
+            <div class="note-context-panel" data-testid="outline-panel" data-inspector-pane="outline" role="tabpanel">
+              <h2 class="note-context-title">Outline</h2>
+              <div data-testid="outline-list">
+                <p class="note-context-empty">No headings in this note.</p>
+              </div>
+            </div>
+
+            <div class="note-context-panel" data-testid="frontmatter-panel" data-inspector-pane="properties" role="tabpanel">
               <h2 class="note-context-title">Properties</h2>
               <p class="note-context-empty" data-testid="frontmatter-empty">No frontmatter.</p>
               <p class="note-context-warning" data-testid="frontmatter-warning" role="status" hidden></p>
               <p class="note-context-error" data-testid="frontmatter-error" role="status" hidden></p>
               <dl class="frontmatter-list" data-testid="frontmatter-list"></dl>
               <ul class="tag-list" data-testid="tag-list" aria-label="Tags"></ul>
+              <div class="properties-editor-host" data-testid="properties-editor"></div>
             </div>
-            <div class="note-context-panel" data-testid="links-panel">
-              <h2 class="note-context-title">Links</h2>
+
+            <div class="note-context-panel" data-testid="links-panel" data-inspector-pane="links" role="tabpanel">
+              <h2 class="note-context-title">Outgoing links</h2>
               <p class="note-context-empty" data-testid="links-empty">No outgoing links.</p>
               <p class="note-context-error" data-testid="links-error" role="status" hidden></p>
               <ul class="link-list" data-testid="link-list" aria-label="Outgoing links"></ul>
             </div>
-            <div class="note-context-panel" data-testid="backlinks-panel">
+
+            <div class="note-context-panel" data-testid="backlinks-panel" data-inspector-pane="backlinks" role="tabpanel">
               <h2 class="note-context-title">Backlinks</h2>
               <p class="note-context-empty" data-testid="backlinks-empty">No notes link here.</p>
               <p class="note-context-error" data-testid="backlinks-error" role="status" hidden></p>
               <ul class="link-list" data-testid="backlink-list" aria-label="Backlinks"></ul>
             </div>
+
+            <div class="note-context-panel" data-testid="local-graph-panel" data-inspector-pane="graph" role="tabpanel" hidden>
+              <h2 class="note-context-title">Local graph</h2>
+              <div class="local-graph-host" data-testid="local-graph-host"></div>
+            </div>
           </section>
-        </main>
+
+          <p class="inspector-empty-hint" data-testid="inspector-empty-hint">
+            Select a note to see its outline, properties, links, and local graph.
+          </p>
+        </aside>
       </div>
 
+      <!-- Status bar (26px) -->
       <footer
         class="statusbar"
         role="contentinfo"
         data-testid="statusbar"
         aria-live="polite"
       >
-        <span class="status-text" data-testid="status-text" data-state="ready" tabindex="0" title="Ready">Ready</span>
-        <span class="status-meta" data-testid="status-meta">Markdown</span>
+        <div class="status-left">
+          <span class="status-text" data-testid="status-text" data-state="ready" tabindex="0" title="Ready">Ready</span>
+        </div>
+        <div class="status-right">
+          <span class="status-item" data-testid="status-cursor" hidden></span>
+          <span class="status-item" data-testid="status-words" hidden></span>
+          <span class="status-meta" data-testid="status-meta">Markdown</span>
+          <button
+            class="status-icon-btn"
+            type="button"
+            data-testid="theme-toggle-button"
+            aria-label="Cycle theme"
+            title="Switch theme (Warm Tuff / Basalt / System)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 3v2"/><path d="M12 19v2"/><path d="M3 12h2"/><path d="M19 12h2"/><path d="m5.6 5.6 1.4 1.4"/><path d="m17 17 1.4 1.4"/><path d="m5.6 18.4 1.4-1.4"/><path d="m17 7 1.4-1.4"/></svg>
+          </button>
+          <span class="app-version" data-testid="app-version"></span>
+        </div>
       </footer>
     </div>
 
@@ -216,9 +365,8 @@
           spellcheck="false"
         />
         <p class="note-path-help" id="note-path-help" data-testid="note-path-help">
-          Use / to put the note in a subfolder, for example daily/2026-12-05.md.
-          Markdown extensions only: md, markdown, mdown, mkd. Pumice does not
-          create folders yet, so the folder must already exist.
+          Use / to place the note in a subfolder, for example daily/2026-12-19.md.
+          Markdown extensions only: md, markdown, mdown, mkd.
         </p>
         <p class="note-path-error" data-testid="note-path-error" role="alert" hidden></p>
         <div class="note-path-actions">
@@ -231,6 +379,8 @@
         </div>
       </form>
     </dialog>
+
+    <div class="modal-root" data-testid="modal-root" hidden></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>
