@@ -1510,6 +1510,15 @@ kbd {
   border-color: var(--accent);
 }
 
+.note-preview .task-checkbox.is-checked::after,
+.note-preview .task-checkbox[aria-checked="true"]::after {
+  content: "✓";
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
 /* Links & Wikilinks */
 .note-preview a {
   color: var(--accent);
@@ -3048,9 +3057,16 @@ kbd {
 
 .graph-controls {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
+}
+
+.graph-search-input {
+  flex: 1 1 auto;
+  width: auto !important;
+  min-width: 120px;
 }
 
 .graph-control-row {
@@ -3065,14 +3081,22 @@ kbd {
 }
 
 /* Live Preview frontmatter & callout body */
-.cm-lp-frontmatter {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 0.88em;
+.cm-lp-frontmatter,
+.cm-lp-frontmatter span {
+  color: var(--text-muted) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 0.88em !important;
+  font-weight: 400 !important;
+  font-style: normal !important;
+  text-decoration: none !important;
+}
+
+.cm-lp-callout-body,
+.cm-lp-callout-body span {
+  font-style: normal !important;
 }
 
 .cm-lp-callout-body {
-  font-style: normal;
   border-left: 3px solid var(--accent-soft);
   padding-left: 12px;
 }

@@ -298,16 +298,17 @@ interface PaletteTokens {
 function readPalette(doc: Document): PaletteTokens {
   const win = doc.defaultView;
   const styles = win ? win.getComputedStyle(doc.documentElement) : null;
+  const isDark = doc.documentElement.dataset.theme === 'dark';
   const get = (name: string, fallback: string) => styles?.getPropertyValue(name).trim() || fallback;
   return {
-    bg: get('--bg-canvas', '#f7f4ee'),
-    node: get('--graph-node', '#5a5248'),
-    nodeActive: get('--graph-node-active', '#2f6b6e'),
-    nodeUnresolved: get('--text-muted', '#776f63'),
-    edge: get('--graph-edge', 'rgba(82, 75, 66, 0.25)'),
-    edgeActive: get('--accent', '#2f6b6e'),
-    label: get('--text-primary', '#24201b'),
-    labelMuted: get('--text-secondary', '#524b42'),
+    bg: get('--bg-canvas', isDark ? '#1c1b19' : '#f7f4ee'),
+    node: get('--graph-node', isDark ? '#a59b8c' : '#5a5248'),
+    nodeActive: get('--graph-node-active', isDark ? '#63b0b3' : '#2f6b6e'),
+    nodeUnresolved: get('--text-muted', isDark ? '#847b6e' : '#776f63'),
+    edge: get('--graph-edge', isDark ? 'rgba(181, 171, 156, 0.22)' : 'rgba(82, 75, 66, 0.25)'),
+    edgeActive: get('--accent', isDark ? '#63b0b3' : '#2f6b6e'),
+    label: isDark ? get('--text-primary', '#ebe5db') : '#24201b',
+    labelMuted: isDark ? get('--text-secondary', '#b5ab9c') : '#524b42',
   };
 }
 
@@ -544,31 +545,60 @@ export function createGraphController(options: GraphControllerOptions) {
       }
     }
 
-    // Labels
+    // Labels with bounding-box collision culling (priority: hovered/active > degree)
+    // and horizontal clamping so edge labels stay inside the canvas.
     ctx.globalAlpha = 1;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     const fontSize = Math.max(9.5, 11 / Math.sqrt(zoom));
     ctx.font = `500 ${fontSize}px ui-sans-serif, system-ui, sans-serif`;
 
-    // Always draw hovered/active/neighbor labels; for dense global graphs,
-    // show only high-degree hubs unless zoomed in, avoiding label soup.
     const hubThreshold = layout.nodes.length > 20 ? 3 : 0;
-    for (const n of layout.nodes) {
+    const candidates = [...layout.nodes].sort((a, b) => {
+      const pa = a.id === hoveredId ? 3 : a.id === activeId ? 2 : focusSet?.has(a.id) ? 1 : 0;
+      const pb = b.id === hoveredId ? 3 : b.id === activeId ? 2 : focusSet?.has(b.id) ? 1 : 0;
+      return pb - pa || b.degree - a.degree;
+    });
+
+    const placedBoxes: Array<{ l: number; r: number; t: number; b: number }> = [];
+    const halfViewW = (width / 2) / zoom;
+    const centerWorldX = -panX / zoom;
+    const minWorldX = centerWorldX - halfViewW + 4 / zoom;
+    const maxWorldX = centerWorldX + halfViewW - 4 / zoom;
+
+    for (const n of candidates) {
+      const isPriority = n.id === hoveredId || n.id === activeId;
       const showLabel =
+        isPriority ||
         n.id === focusId ||
-        n.id === hoveredId ||
-        n.id === activeId ||
         Boolean(focusSet?.has(n.id)) ||
         mode === 'local' ||
         layout.nodes.length <= 16 ||
         zoom >= 1.35 ||
         (zoom >= 0.65 && n.degree >= hubThreshold);
       if (!showLabel) continue;
+
+      const textWidth = typeof ctx.measureText === 'function'
+        ? ctx.measureText(n.label).width
+        : n.label.length * fontSize * 0.56;
+      let lx = n.x;
+      const ly = n.y + n.radius + 4;
+      const halfW = textWidth / 2;
+      if (mode === 'local') {
+        if (lx - halfW < minWorldX) lx = minWorldX + halfW;
+        if (lx + halfW > maxWorldX) lx = maxWorldX - halfW;
+      }
+      const pad = 2 / zoom;
+      const box = { l: lx - halfW - pad, r: lx + halfW + pad, t: ly - pad, b: ly + fontSize + pad };
+      if (!isPriority && placedBoxes.some((p) => box.l < p.r && box.r > p.l && box.t < p.b && box.b > p.t)) {
+        continue;
+      }
+      placedBoxes.push(box);
+
       const dimmed = focusSet && !focusSet.has(n.id);
-      ctx.globalAlpha = dimmed ? 0.2 : n.id === activeId || n.id === hoveredId ? 1 : 0.86;
-      ctx.fillStyle = n.id === activeId || n.id === hoveredId ? pal.label : pal.labelMuted;
-      ctx.fillText(n.label, n.x, n.y + n.radius + 4);
+      ctx.globalAlpha = dimmed ? 0.2 : isPriority ? 1 : 0.88;
+      ctx.fillStyle = isPriority ? pal.label : pal.labelMuted;
+      ctx.fillText(n.label, lx, ly);
     }
 
     ctx.restore();
