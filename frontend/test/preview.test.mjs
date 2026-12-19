@@ -4,11 +4,15 @@ import { readFile } from 'node:fs/promises';
 import { loadShellDom } from './helpers/dom.mjs';
 import {
   MAX_PREVIEW_CHARS,
+  TASK_TOGGLE_EVENT,
   TOO_LARGE_NOTICE,
   createMarkdownPreview,
+  enhanceRenderedMarkdown,
   isVaultRelativePath,
+  renderMarkdown,
   renderMarkdownHtml,
   schemeOf,
+  stripComments,
 } from '../src/markdown.ts';
 import { vaultImageSrc } from '../src/asset-url.ts';
 import { createShellView } from '../src/ui.ts';
@@ -596,4 +600,197 @@ test('the preview of an open note renders real repository Markdown', async () =>
   assert.ok(container.querySelectorAll('ul li').length > 0, 'its lists render');
   assert.ok(container.querySelector('pre code'), 'its fenced commands render');
   assert.equal(container.querySelectorAll('script').length, 0);
+});
+
+// ---- rich markdown features -----------------------------------------------
+
+test('renders highlights, strips %%comments%% outside code, and supports footnotes', async () => {
+  const md = [
+    'This is ==important== text %%secret comment%%.',
+    '',
+    '%%',
+    'multiline hidden',
+    '%%',
+    '',
+    'Keep `%%literal%%` and a footnote[^n1].',
+    '',
+    '```md',
+    '%%code comment%%',
+    '```',
+    '',
+    '[^n1]: Footnote *body* text.',
+  ].join('\n');
+
+  assert.match(stripComments(md), /%%literal%%/);
+  assert.match(stripComments(md), /%%code comment%%/);
+  assert.doesNotMatch(stripComments(md), /secret comment/);
+  assert.doesNotMatch(stripComments(md), /multiline hidden/);
+
+  const { container, pane } = await mountPreview();
+  pane.render(md, 'notes/rich.md');
+
+  assert.equal(container.querySelector('mark.md-highlight').textContent, 'important');
+  assert.doesNotMatch(container.textContent, /secret comment/);
+  assert.doesNotMatch(container.textContent, /multiline hidden/);
+  assert.match(container.textContent, /%%literal%%/);
+  assert.match(container.textContent, /%%code comment%%/);
+
+  const fnRef = container.querySelector('[data-footnote-ref="n1"]');
+  assert.ok(fnRef);
+  assert.equal(fnRef.textContent, '1');
+  const fnDef = container.querySelector('[data-footnote-def="n1"]');
+  assert.ok(fnDef);
+  assert.equal(fnDef.querySelector('em').textContent, 'body');
+});
+
+test('interactive task checkboxes report exact source lines and emit toggle events', async () => {
+  const toggled = [];
+  const { container, pane, document, window } = await mountPreview({
+    onToggleTask: (detail) => toggled.push(detail),
+  });
+  const events = [];
+  document.addEventListener(TASK_TOGGLE_EVENT, (e) => events.push(e.detail));
+
+  const md = [
+    '# Tasks',
+    '',
+    '- [ ] first',
+    '- [x] second',
+    '```md',
+    '- [ ] inside code fence',
+    '```',
+    '- [ ] third',
+  ].join('\n');
+
+  pane.render(md, 'notes/tasks.md');
+  const boxes = [...container.querySelectorAll('.task-checkbox[data-task-line]')];
+  assert.equal(boxes.length, 3);
+  assert.deepEqual(
+    boxes.map((b) => [Number(b.getAttribute('data-task-line')), b.getAttribute('aria-checked')]),
+    [
+      [3, 'false'],
+      [4, 'true'],
+      [8, 'false'],
+    ],
+  );
+
+  boxes[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  assert.equal(boxes[0].getAttribute('aria-checked'), 'true');
+  assert.deepEqual(toggled, [{ path: 'notes/tasks.md', line: 3, checked: true }]);
+  assert.deepEqual(events, [{ path: 'notes/tasks.md', line: 3, checked: true }]);
+
+  boxes[2].dispatchEvent(new window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  assert.equal(boxes[2].getAttribute('aria-checked'), 'true');
+  assert.equal(toggled[1].line, 8);
+});
+
+test('wikilinks parse heading, block, alias and resolved/unresolved classes', async () => {
+  const { container, pane } = await mountPreview({
+    isResolved: (target) => target.startsWith('Known'),
+  });
+  pane.render(
+    '[[Known#Section|Alias]] [[Known#^blk1]] [[Missing]]',
+    'notes/index.md',
+  );
+  const links = [...container.querySelectorAll('a.wiki-link')];
+  assert.equal(links.length, 3);
+  assert.equal(links[0].getAttribute('data-wikilink'), 'Known#Section');
+  assert.equal(links[0].getAttribute('data-wiki-note'), 'Known');
+  assert.equal(links[0].getAttribute('data-wiki-heading'), 'Section');
+  assert.equal(links[0].textContent, 'Alias');
+  assert.equal(links[0].classList.contains('is-resolved'), true);
+  assert.equal(links[1].getAttribute('data-wiki-block'), 'blk1');
+  assert.equal(links[2].classList.contains('is-unresolved'), true);
+});
+
+test('embeds support image width sizing, note resolution and cycle/depth loop guards', async () => {
+  const notes = {
+    a: 'Inside A ![[b]]',
+    b: 'Inside B ![[a]]',
+    deep: 'Level ![[deep2]]',
+    deep2: 'Level ![[deep3]]',
+    deep3: 'Level ![[deep4]]',
+    deep4: 'Too deep',
+  };
+  const { container, pane } = await mountPreview({
+    imageUrl: vaultImageSrc,
+    resolveEmbed: (target) => notes[target.toLowerCase()] ?? null,
+    maxEmbedDepth: 3,
+  });
+
+  pane.render('![[diagram.png|300]]\n\n![[shot.png|640x480]]\n\n![[a]]\n\n![[deep]]', 'notes/root.md');
+
+  const imgs = [...container.querySelectorAll('img.md-embed-image')];
+  assert.equal(imgs.length, 2);
+  assert.equal(imgs[0].getAttribute('width'), '300');
+  assert.equal(imgs[1].getAttribute('width'), '640');
+  assert.equal(imgs[1].getAttribute('height'), '480');
+  assert.equal(imgs[0].getAttribute('src'), 'pumice-image://localhost/diagram.png');
+
+  assert.match(container.textContent, /Inside A/);
+  assert.match(container.textContent, /Inside B/);
+  assert.ok(container.querySelectorAll('[data-embed-error="cycle"]').length >= 2, 'cycle and depth guards trigger');
+  assert.doesNotMatch(container.textContent, /Too deep/, 'max depth stops recursion');
+});
+
+test('callouts render foldable details/summary and mineral-toned SVG icons after sanitize', async () => {
+  const md = [
+    '> [!tip]+ Volcanic tip',
+    '> Warm stone stays calm.',
+    '',
+    '> [!warning]- Collapsed caution',
+    '> Check backups first.',
+    '',
+    '> [!danger] Alert',
+    '> <script>alert(1)</script>Do not lose work.',
+  ].join('\n');
+
+  const { container, pane } = await mountPreview();
+  pane.render(md, 'notes/callouts.md');
+
+  const details = [...container.querySelectorAll('details.callout')];
+  assert.equal(details.length, 2);
+  assert.equal(details[0].hasAttribute('open'), true);
+  assert.equal(details[0].getAttribute('data-callout'), 'tip');
+  assert.match(details[0].querySelector('summary').textContent, /Volcanic tip/);
+  assert.equal(details[1].hasAttribute('open'), false);
+  assert.equal(details[1].getAttribute('data-callout'), 'warning');
+
+  const danger = container.querySelector('div.callout-danger');
+  assert.ok(danger);
+  assert.equal(container.querySelectorAll('script').length, 0);
+  assert.equal(container.querySelectorAll('.callout-icon svg').length, 3);
+});
+
+test('math, mermaid placeholders and enhanceRenderedMarkdown work safely', async () => {
+  const dom = await loadShellDom();
+  const doc = dom.window.document;
+  const html = renderMarkdown(
+    'Price is $5 and $10.\n\nInline $E=mc^2$.\n\n$$\na^2 + b^2 = c^2\n$$\n\n```js\nconst x = 1;\n```\n\n```mermaid\ngraph LR; A-->B;\n```',
+    { document: doc },
+  );
+  const container = doc.querySelector('[data-testid="note-preview"]');
+  container.innerHTML = html;
+
+  assert.equal(container.querySelectorAll('.math-inline').length, 1);
+  assert.equal(container.querySelector('.math-inline').getAttribute('data-math'), 'E=mc^2');
+  assert.equal(container.querySelectorAll('.math-block').length, 1);
+  assert.equal(container.querySelectorAll('pre.mermaid-source[data-mermaid="true"]').length, 1);
+
+  const copied = [];
+  await enhanceRenderedMarkdown(container, {
+    enableHighlight: true,
+    enableMath: true,
+    enableMermaid: false, // jsdom has no SVG layout engine for mermaid
+    copyToClipboard: (text) => copied.push(text),
+  });
+
+  const badge = container.querySelector('.code-block-lang');
+  assert.equal(badge.textContent, 'js');
+  const copyBtn = container.querySelector('.code-copy-btn');
+  copyBtn.click();
+  assert.deepEqual(copied, ['const x = 1;']);
+  assert.ok(container.querySelector('code.hljs'), 'highlight.js applied');
+  assert.equal(container.querySelector('.math-inline').getAttribute('data-math-rendered'), 'true');
+  assert.equal(container.querySelector('.math-block').getAttribute('data-math-rendered'), 'true');
 });
