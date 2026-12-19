@@ -35,6 +35,21 @@ fn non_utf8_filename_refuses_listing_without_lossy_alias() {
     assert_eq!(vault.read("\u{fffd}.md").unwrap().content, "valid");
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_hidden_and_non_markdown_files_do_not_block_listing() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(std::ffi::OsString::from_vec(b".\xff.md".to_vec())), "hidden").unwrap();
+    std::fs::write(dir.path().join(std::ffi::OsString::from_vec(b"\xff.bin".to_vec())), "blob").unwrap();
+    std::fs::write(dir.path().join("good.md"), "ok").unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let listed = vault.list_with_warnings(Default::default()).unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].relative_path, "good.md");
+    assert!(listed.warnings.is_empty());
+}
+
 #[test]
 fn native_nested_path_is_returned_with_forward_slashes() {
     let dir = tempfile::tempdir().unwrap();

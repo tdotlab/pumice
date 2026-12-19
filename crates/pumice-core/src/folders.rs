@@ -7,8 +7,8 @@
 //! following them.
 
 use crate::error::{error, ioe, VaultError};
-use crate::model::FolderEntry;
-use crate::vault::{fsync_dir, rename_noreplace, to_api_path, Vault};
+use crate::model::{FolderEntry, TrashMode};
+use crate::vault::{fsync_dir, is_symlink_or_reparse, rename_noreplace, to_api_path, Vault};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +28,7 @@ impl Vault {
         let parent = target.parent().unwrap();
         self.checked_parent(parent, &api)?;
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(error("SECURITY", Some(&api))),
+            Ok(meta) if is_symlink_or_reparse(&meta) => return Err(error("SECURITY", Some(&api))),
             Ok(_) => return Err(error("EEXIST", Some(&api))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(ioe(e, Some(&api))),
@@ -54,7 +54,7 @@ impl Vault {
         let (source, from_api) = self.resolve_folder(from)?;
         let (target, to_api) = self.resolve_folder(to)?;
         let meta = fs::symlink_metadata(&source).map_err(|e| ioe(e, Some(&from_api)))?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(error("SECURITY", Some(&from_api)));
         }
         if !meta.is_dir() {
@@ -81,7 +81,7 @@ impl Vault {
             });
         }
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if is_symlink_or_reparse(&meta) => {
                 return Err(error("SECURITY", Some(&to_api)))
             }
             Ok(_) => return Err(error("EEXIST", Some(&to_api))),
@@ -101,19 +101,48 @@ impl Vault {
         })
     }
 
-    /// Deletes a directory.
+    /// Removes a directory according to [`Vault::trash_mode`] (OS Trash /
+    /// Recycle Bin by default).
     ///
     /// Refused cases: the vault root, empty/`.` paths, absolute paths, any
-    /// `..` component, symlinks, and paths resolving outside the vault
-    /// (`SECURITY`); a non-directory is `ENOTDIR`. With `recursive == false`
-    /// the directory must be empty, otherwise `ENOTEMPTY`. With
-    /// `recursive == true` the contents are deleted bottom-up; symlink
-    /// entries are unlinked, never followed, so nothing outside the vault can
-    /// be touched.
+    /// `..` component, symlinks/reparse points, and paths resolving outside the
+    /// vault (`SECURITY`); a non-directory is `ENOTDIR`. With `recursive == false`
+    /// the directory must be empty, otherwise `ENOTEMPTY`.
     pub fn delete_folder(&self, path: &str, recursive: bool) -> Result<(), VaultError> {
+        self.delete_folder_inner(path, recursive, self.trash_mode)
+    }
+
+    /// Permanently removes a directory (bypassing Trash).
+    ///
+    /// With `recursive == true`, contents are deleted bottom-up; symlink and
+    /// junction entries are unlinked without following them.
+    pub fn delete_folder_permanent(&self, path: &str, recursive: bool) -> Result<(), VaultError> {
+        self.delete_folder_inner(path, recursive, TrashMode::Permanent)
+    }
+
+    /// Moves a directory into `<vault>/.trash/` and returns its vault-relative
+    /// destination path.
+    pub fn delete_folder_to_vault_trash(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<String, VaultError> {
+        let (target, api, real) = self.validate_delete_folder(path, recursive)?;
+        let trashed = self.move_to_vault_trash(&target, &api)?;
+        if let Some(parent) = real.parent() {
+            fsync_dir(parent);
+        }
+        Ok(trashed)
+    }
+
+    fn validate_delete_folder(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<(PathBuf, String, PathBuf), VaultError> {
         let (target, api) = self.resolve_folder(path)?;
         let meta = fs::symlink_metadata(&target).map_err(|e| ioe(e, Some(&api)))?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(error("SECURITY", Some(&api)));
         }
         if !meta.is_dir() {
@@ -123,10 +152,38 @@ impl Vault {
         if !real.starts_with(&self.root) || real == self.root {
             return Err(error("SECURITY", Some(&api)));
         }
-        if recursive {
-            remove_dir_contents(&target, &api)?;
-        } else {
-            fs::remove_dir(&target).map_err(|e| ioe(e, Some(&api)))?;
+        if !recursive {
+            let mut entries = fs::read_dir(&target).map_err(|e| ioe(e, Some(&api)))?;
+            if entries.next().is_some() {
+                return Err(error("ENOTEMPTY", Some(&api)));
+            }
+        }
+        Ok((target, api, real))
+    }
+
+    fn delete_folder_inner(
+        &self,
+        path: &str,
+        recursive: bool,
+        mode: TrashMode,
+    ) -> Result<(), VaultError> {
+        let (target, api, real) = self.validate_delete_folder(path, recursive)?;
+        match mode {
+            TrashMode::System => {
+                // Ensure no symlink/reparse point inside a recursive folder
+                // tricks an OS trash backend into following outside the vault.
+                self.move_to_system_trash(&target, &api)?;
+            }
+            TrashMode::VaultTrash => {
+                self.move_to_vault_trash(&target, &api)?;
+            }
+            TrashMode::Permanent => {
+                if recursive {
+                    remove_dir_contents(&target, &api)?;
+                } else {
+                    fs::remove_dir(&target).map_err(|e| ioe(e, Some(&api)))?;
+                }
+            }
         }
         if let Some(parent) = real.parent() {
             fsync_dir(parent);
@@ -158,15 +215,23 @@ impl Vault {
 }
 
 /// Deletes the contents of `dir` (which must be a real directory) without
-/// following symlinks, then removes `dir` itself.
+/// following symlinks or Windows junctions, then removes `dir` itself.
 fn remove_dir_contents(dir: &Path, api: &str) -> Result<(), VaultError> {
     let entries = fs::read_dir(dir).map_err(|e| ioe(e, Some(api)))?;
     for entry in entries {
         let entry = entry.map_err(|e| ioe(e, Some(api)))?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| ioe(e, Some(api)))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            // Unlink the entry itself (symlinks included); never follow it.
+        if is_symlink_or_reparse(&meta) {
+            // Unlink symlink or junction itself; never recurse into target.
+            if meta.is_dir() {
+                fs::remove_dir(&path)
+                    .or_else(|_| fs::remove_file(&path))
+                    .map_err(|e| ioe(e, Some(api)))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| ioe(e, Some(api)))?;
+            }
+        } else if !meta.is_dir() {
             fs::remove_file(&path).map_err(|e| ioe(e, Some(api)))?;
         } else {
             remove_dir_contents(&path, api)?;

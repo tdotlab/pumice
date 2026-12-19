@@ -1,10 +1,32 @@
-use pumice_core::{SearchQuery, Vault, VaultError, WriteOptions};
+use pumice_core::{SearchQuery, TrashMode, Vault, VaultError, WriteOptions};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-#[derive(Default)]
-pub struct Session(Mutex<Option<Vault>>);
+pub struct Session {
+    vault: Mutex<Option<Vault>>,
+    trash_mode: TrashMode,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            vault: Mutex::new(None),
+            trash_mode: TrashMode::System,
+        }
+    }
+}
+
+impl Session {
+    #[cfg(test)]
+    pub fn with_trash_mode(trash_mode: TrashMode) -> Self {
+        Self {
+            vault: Mutex::new(None),
+            trash_mode,
+        }
+    }
+}
 
 fn fail(error: VaultError) -> Value {
     json!({"ok": false, "error": error})
@@ -68,7 +90,7 @@ fn path_rejection(path: &str) -> Option<Value> {
 }
 impl Session {
     fn with_vault<F: FnOnce(&Vault) -> Value>(&self, f: F) -> Value {
-        match self.0.lock() {
+        match self.vault.lock() {
             Ok(lock) => match lock.as_ref() {
                 Some(vault) => f(vault),
                 None => error("NO_VAULT", "No vault is open", None),
@@ -76,33 +98,52 @@ impl Session {
             Err(_) => error("VAULT_ERROR", "Vault session is unavailable", None),
         }
     }
+    /// Returns the canonical root path of the currently opened vault, if any.
+    pub fn root_path(&self) -> Option<PathBuf> {
+        self.vault.lock().ok()?.as_ref().map(|v| v.root.clone())
+    }
+    pub fn close(&self) -> Value {
+        match self.vault.lock() {
+            Ok(mut lock) => {
+                *lock = None;
+                json!({"ok": true, "closed": true})
+            }
+            Err(_) => error("VAULT_ERROR", "Vault session is unavailable", None),
+        }
+    }
     pub fn open(&self, root: impl AsRef<std::path::Path>) -> Value {
         let vault = match Vault::open(root) {
+            Ok(v) => v.with_trash_mode(self.trash_mode),
+            Err(e) => return fail(e),
+        };
+        let listed = match vault.list_with_warnings(Default::default()) {
             Ok(v) => v,
             Err(e) => return fail(e),
         };
-        let files = match vault.list(Default::default()) {
-            Ok(v) => v.into_iter().map(object).collect::<Vec<_>>(),
-            Err(e) => return fail(e),
-        };
+        let files = listed.entries.into_iter().map(object).collect::<Vec<_>>();
+        let warnings = listed.warnings;
         let root = vault.root.to_string_lossy().into_owned();
         let name = vault
             .root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.clone());
-        match self.0.lock() {
+        match self.vault.lock() {
             Ok(mut lock) => {
                 *lock = Some(vault);
-                json!({"ok":true,"vault":{"root":root,"name":name,"files":files}})
+                json!({"ok":true,"vault":{"root":root,"name":name,"files":files,"warnings":warnings}})
             }
             Err(_) => error("VAULT_ERROR", "Vault session is unavailable", None),
         }
     }
     pub fn list(&self) -> Value {
-        self.with_vault(|v| match v.list(Default::default()) {
-            Ok(files) => {
-                json!({"ok":true,"files":files.into_iter().map(object).collect::<Vec<_>>()})
+        self.with_vault(|v| match v.list_with_warnings(Default::default()) {
+            Ok(listed) => {
+                json!({
+                    "ok": true,
+                    "files": listed.entries.into_iter().map(object).collect::<Vec<_>>(),
+                    "warnings": listed.warnings,
+                })
             }
             Err(e) => fail(e),
         })
@@ -117,7 +158,7 @@ impl Session {
     /// vault stays behind the same lock as note reads; a missing vault is a
     /// plain error so the protocol can answer 404.
     pub fn image(&self, path: &str) -> Result<pumice_core::ImageAsset, VaultError> {
-        match self.0.lock() {
+        match self.vault.lock() {
             Ok(lock) => match lock.as_ref() {
                 Some(vault) => vault.read_image(path),
                 None => Err(vault_error("NO_VAULT", Some(path))),
@@ -171,20 +212,40 @@ impl Session {
         })
     }
     pub fn rename(&self, from: &str, to: &str) -> Value {
-        self.with_vault(|v| match v.rename_note(from, to) {
-            Ok(note) => json!({"ok":true,"note":object(note)}),
+        self.rename_with_links(from, to, false)
+    }
+    pub fn rename_with_links(&self, from: &str, to: &str, update_links: bool) -> Value {
+        self.with_vault(|v| match v.rename_note_with_links(from, to, update_links) {
+            Ok(res) => {
+                let mut out = json!({"ok":true,"note":object(res.note)});
+                if update_links {
+                    out["updatedNotes"] = json!(res.updated_notes);
+                    out["updatedLinks"] = json!(res.updated_links);
+                }
+                out
+            }
             Err(e) => fail(e),
         })
     }
     pub fn move_note(&self, from: &str, to: &str) -> Value {
+        self.move_note_with_links(from, to, false)
+    }
+    pub fn move_note_with_links(&self, from: &str, to: &str, update_links: bool) -> Value {
         if let Some(rejection) = path_rejection(from) {
             return rejection;
         }
         if let Some(rejection) = path_rejection(to) {
             return rejection;
         }
-        self.with_vault(|v| match v.move_note(from, to) {
-            Ok(note) => json!({"ok":true,"note":object(note)}),
+        self.with_vault(|v| match v.rename_note_with_links(from, to, update_links) {
+            Ok(res) => {
+                let mut out = json!({"ok":true,"note":object(res.note)});
+                if update_links {
+                    out["updatedNotes"] = json!(res.updated_notes);
+                    out["updatedLinks"] = json!(res.updated_links);
+                }
+                out
+            }
             Err(e) => fail(e),
         })
     }
@@ -193,7 +254,7 @@ impl Session {
             return rejection;
         }
         self.with_vault(|v| match v.delete_note(path) {
-            Ok(()) => json!({"ok":true,"deleted":true}),
+            Ok(()) => json!({"ok":true,"deleted":true,"trashed":v.trash_mode() != TrashMode::Permanent}),
             Err(e) => fail(e),
         })
     }
@@ -207,14 +268,24 @@ impl Session {
         })
     }
     pub fn rename_folder(&self, from: &str, to: &str) -> Value {
+        self.rename_folder_with_links(from, to, false)
+    }
+    pub fn rename_folder_with_links(&self, from: &str, to: &str, update_links: bool) -> Value {
         if let Some(rejection) = path_rejection(from) {
             return rejection;
         }
         if let Some(rejection) = path_rejection(to) {
             return rejection;
         }
-        self.with_vault(|v| match v.rename_folder(from, to) {
-            Ok(entry) => json!({"ok":true,"folder":folder(entry)}),
+        self.with_vault(|v| match v.rename_folder_with_links(from, to, update_links) {
+            Ok((entry, updated_notes, updated_links)) => {
+                let mut out = json!({"ok":true,"folder":folder(entry)});
+                if update_links {
+                    out["updatedNotes"] = json!(updated_notes);
+                    out["updatedLinks"] = json!(updated_links);
+                }
+                out
+            }
             Err(e) => fail(e),
         })
     }
@@ -223,7 +294,12 @@ impl Session {
             return rejection;
         }
         self.with_vault(|v| match v.delete_folder(path, recursive) {
-            Ok(()) => json!({"ok":true,"deleted":true,"recursive":recursive}),
+            Ok(()) => json!({
+                "ok": true,
+                "deleted": true,
+                "trashed": v.trash_mode() != TrashMode::Permanent,
+                "recursive": recursive
+            }),
             Err(e) => fail(e),
         })
     }
@@ -267,10 +343,142 @@ impl Session {
         })
     }
 
-    /// Parsed frontmatter of `path`; tags are included in the payload.
+    /// Parsed frontmatter of `path`; tags, aliases, raw YAML, and structured
+    /// JSON representation are included in the payload.
     pub fn frontmatter(&self, path: &str) -> Value {
         self.with_vault(|v| match v.frontmatter(path) {
             Ok(frontmatter) => json!({"ok":true,"frontmatter":frontmatter}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn list_tags(&self) -> Value {
+        self.with_vault(|v| match v.list_tags() {
+            Ok(tags) => json!({"ok": true, "tags": tags}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn note_outline(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.note_outline(path) {
+            Ok(headings) => json!({"ok": true, "headings": headings}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn quick_search(&self, query: &str, max_results: Option<usize>) -> Value {
+        self.with_vault(|v| match v.quick_search(query, max_results) {
+            Ok(hits) => json!({"ok": true, "hits": hits}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn vault_graph(
+        &self,
+        center: Option<&str>,
+        depth: Option<usize>,
+        include_unresolved: bool,
+    ) -> Value {
+        self.with_vault(|v| match v.vault_graph(center, depth, include_unresolved) {
+            Ok(graph) => json!({"ok": true, "graph": graph}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn read_config(&self, name: &str) -> Value {
+        self.with_vault(|v| match v.read_vault_config(name) {
+            Ok(data) => json!({"ok": true, "name": name, "data": data}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn write_config(&self, name: &str, data: &Value) -> Value {
+        self.with_vault(|v| match v.write_vault_config(name, data) {
+            Ok(()) => json!({"ok": true, "name": name}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn read_obsidian_hints(&self) -> Value {
+        self.with_vault(|v| json!({"ok": true, "hints": v.read_obsidian_hints()}))
+    }
+
+    pub fn save_draft(&self, path: &str, content: &str, base_version: Option<&str>) -> Value {
+        self.with_vault(|v| match v.save_draft(path, content, base_version) {
+            Ok(draft) => json!({"ok": true, "draft": draft}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn load_draft(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.load_draft(path) {
+            Ok(draft) => json!({"ok": true, "draft": draft}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn clear_draft(&self, path: &str) -> Value {
+        self.with_vault(|v| match v.clear_draft(path) {
+            Ok(cleared) => json!({"ok": true, "cleared": cleared}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn list_drafts(&self) -> Value {
+        self.with_vault(|v| match v.list_drafts() {
+            Ok(drafts) => json!({"ok": true, "drafts": drafts}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn save_attachment(&self, folder: &str, filename: &str, bytes: &[u8]) -> Value {
+        self.with_vault(|v| match v.save_attachment(folder, filename, bytes) {
+            Ok(path) => json!({"ok": true, "path": path}),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn ensure_daily_note(
+        &self,
+        folder: &str,
+        date_format: Option<&str>,
+        date_override: Option<&str>,
+        template_path: Option<&str>,
+    ) -> Value {
+        self.with_vault(|v| {
+            match v.ensure_daily_note(folder, date_format, date_override, template_path) {
+                Ok(res) => json!({
+                    "ok": true,
+                    "daily": {
+                        "path": res.path,
+                        "created": res.created,
+                        "note": object(res.note),
+                    }
+                }),
+                Err(e) => fail(e),
+            }
+        })
+    }
+
+    pub fn list_templates(&self, folder: &str) -> Value {
+        self.with_vault(|v| match v.list_templates(folder) {
+            Ok(entries) => json!({
+                "ok": true,
+                "templates": entries.into_iter().map(object).collect::<Vec<_>>(),
+            }),
+            Err(e) => fail(e),
+        })
+    }
+
+    pub fn read_template(
+        &self,
+        path: &str,
+        title: Option<&str>,
+        date_format: Option<&str>,
+        time_format: Option<&str>,
+    ) -> Value {
+        self.with_vault(|v| match v.read_template(path, title, date_format, time_format) {
+            Ok(content) => json!({"ok": true, "content": content}),
             Err(e) => fail(e),
         })
     }
@@ -409,7 +617,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("notes")).unwrap();
         std::fs::write(dir.path().join("notes/a.md"), "a").unwrap();
-        let session = Session::default();
+        let session = Session::with_trash_mode(TrashMode::VaultTrash);
         assert_eq!(session.create_folder("x")["error"]["code"], "NO_VAULT");
         assert_eq!(session.open(dir.path())["ok"], true);
 
@@ -502,7 +710,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("b")).unwrap();
         std::fs::write(dir.path().join("a/one.md"), "one").unwrap();
         std::fs::write(dir.path().join("a/two.md"), "two").unwrap();
-        let session = Session::default();
+        let session = Session::with_trash_mode(TrashMode::VaultTrash);
         assert_eq!(session.delete_note("a/one.md")["error"]["code"], "NO_VAULT");
         assert_eq!(session.move_note("a/one.md", "b/x.md")["error"]["code"], "NO_VAULT");
         assert_eq!(session.open(dir.path())["ok"], true);
@@ -656,5 +864,94 @@ mod tests {
             session.frontmatter("notes/b.md")["frontmatter"]["properties"],
             json!([])
         );
+    }
+
+    #[test]
+    fn new_track_a_commands_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("templates")).unwrap();
+        std::fs::write(
+            dir.path().join("templates/daily.md"),
+            "# {{title}}\nOn {{date}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("alpha.md"),
+            "---\ntitle: Alpha\naliases: [First]\ntags: [work/rust]\n---\n# Heading One\nSee [[beta]] #inline/tag\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("beta.md"), "# Beta\nBody\n").unwrap();
+
+        let session = Session::with_trash_mode(TrashMode::VaultTrash);
+        assert_eq!(session.list_tags()["error"]["code"], "NO_VAULT");
+        assert_eq!(session.open(dir.path())["ok"], true);
+        assert!(session.open(dir.path())["vault"]["warnings"].is_array());
+
+        let tags = session.list_tags();
+        assert_eq!(tags["ok"], true);
+        assert!(tags["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["tag"] == "inline/tag"));
+
+        let outline = session.note_outline("alpha.md");
+        assert_eq!(outline["ok"], true);
+        assert_eq!(outline["headings"][0]["text"], "Heading One");
+
+        let quick = session.quick_search("first", Some(5));
+        assert_eq!(quick["ok"], true);
+        assert_eq!(quick["hits"][0]["relativePath"], "alpha.md");
+
+        let graph = session.vault_graph(None, None, true);
+        assert_eq!(graph["ok"], true);
+        assert_eq!(graph["graph"]["edges"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            session.write_config("settings.json", &json!({"theme": "dark"}))["ok"],
+            true
+        );
+        assert_eq!(
+            session.read_config("settings.json")["data"]["theme"],
+            "dark"
+        );
+        assert_eq!(session.read_obsidian_hints()["ok"], true);
+
+        assert_eq!(
+            session.save_draft("alpha.md", "wip", Some("v1"))["ok"],
+            true
+        );
+        assert_eq!(session.load_draft("alpha.md")["draft"]["content"], "wip");
+        assert_eq!(session.list_drafts()["drafts"].as_array().unwrap().len(), 1);
+        assert_eq!(session.clear_draft("alpha.md")["cleared"], true);
+
+        let att = session.save_attachment("attachments", "pic.png", b"png-data");
+        assert_eq!(att["ok"], true);
+        assert_eq!(att["path"], "attachments/pic.png");
+
+        let daily = session.ensure_daily_note(
+            "Daily",
+            Some("YYYY-MM-DD"),
+            Some("2026-12-19"),
+            Some("templates/daily.md"),
+        );
+        assert_eq!(daily["ok"], true);
+        assert_eq!(daily["daily"]["created"], true);
+        assert_eq!(
+            session.list_templates("templates")["templates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(session.read_template("templates/daily.md", Some("T"), None, None)["ok"], true);
+
+        let moved = session.rename_with_links("beta.md", "gamma.md", true);
+        assert_eq!(moved["ok"], true);
+        assert_eq!(moved["updatedLinks"], 1);
+        assert_eq!(moved["updatedNotes"], json!(["alpha.md"]));
+
+        assert_eq!(session.close()["closed"], true);
+        assert_eq!(session.list()["error"]["code"], "NO_VAULT");
     }
 }

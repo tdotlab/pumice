@@ -25,7 +25,7 @@ pub struct WriteOptions {
 }
 
 /// Metadata returned after a successful write, create, rename, or move.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteResult {
     pub relative_path: String,
@@ -56,7 +56,7 @@ impl Default for ListOptions {
 /// `utf8` is `None` when the file could not be opened or validated, `false`
 /// when it is readable but not valid UTF-8, and `true` when its text is safe
 /// to load into the editor.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListEntry {
     pub relative_path: String,
@@ -71,4 +71,29 @@ pub struct ListEntry {
 #[serde(rename_all = "camelCase")]
 pub struct FolderEntry {
     pub relative_path: String,
+}
+
+/// Result of [`crate::Vault::list_with_warnings`].
+///
+/// `warnings` carries non-fatal problems encountered while walking
+/// subdirectories (e.g., an unreadable nested folder) so the rest of the vault
+/// remains browsable while surfacing the issue to the user.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListResult {
+    pub entries: Vec<ListEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Controls how [`crate::Vault::delete_note`] and [`crate::Vault::delete_folder`]
+/// remove items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrashMode {
+    /// Move removed notes and folders to the OS Trash / Recycle Bin.
+    #[default]
+    System,
+    /// Move removed notes and folders into `<vault>/.trash/`.
+    VaultTrash,
+    /// Permanently unlink/remove from disk (for explicit permanent delete or tests).
+    Permanent,
 }
