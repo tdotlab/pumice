@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { IMAGE_ASSET_SCHEME, vaultImageSrc } from '../src/asset-url.ts';
+import { IMAGE_ASSET_SCHEME, resolveNoteRelativePath, vaultImageSrc } from '../src/asset-url.ts';
 
 test('builds the local image URL for a plain vault-relative path', () => {
   assert.equal(IMAGE_ASSET_SCHEME, 'pumice-image');
@@ -82,4 +82,34 @@ test('uses the runtime convertFileSrc hook when Tauri provides one', () => {
   } finally {
     delete globalThis.window;
   }
+});
+
+test('resolves note-relative ./ and ../ image paths against notePath', () => {
+  assert.equal(resolveNoteRelativePath('./pic.png', 'Field Notes/bed.md'), 'Field Notes/pic.png');
+  assert.equal(
+    resolveNoteRelativePath('../attachments/a.png', 'Field Notes/bed.md'),
+    'attachments/a.png',
+  );
+  assert.equal(
+    vaultImageSrc('./my%20pic.png', 'notes/sub/daily.md'),
+    'pumice-image://localhost/notes/sub/my%20pic.png',
+  );
+  assert.equal(
+    vaultImageSrc('../attachments/map.png', 'Field Notes/bed.md'),
+    'pumice-image://localhost/attachments/map.png',
+  );
+  // Vault-root-relative paths stay vault-root-relative when notePath is given.
+  assert.equal(
+    vaultImageSrc('images/pic.png', 'notes/daily.md'),
+    'pumice-image://localhost/images/pic.png',
+  );
+});
+
+test('rejects note-relative paths that escape above vault root or carry backslashes/schemes', () => {
+  assert.equal(vaultImageSrc('../../escape.png', 'notes/daily.md'), '');
+  assert.equal(vaultImageSrc('../escape.png', 'root.md'), '');
+  assert.equal(vaultImageSrc('./sub\\pic.png', 'notes/daily.md'), '');
+  assert.equal(vaultImageSrc('./pic.png', 'C:\\vault\\daily.md'), '');
+  assert.equal(vaultImageSrc('./pic.png', '/abs/daily.md'), '');
+  assert.equal(vaultImageSrc('C:pic.png', 'notes/daily.md'), '');
 });
