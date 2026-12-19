@@ -221,6 +221,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     banner: requireElement(document, 'editor-banner'),
     bannerText: requireElement(document, 'editor-banner-text'),
     bannerReload: requireElement(document, 'banner-reload-button'),
+    bannerSaveCopy: document.querySelector('[data-testid="banner-save-copy-button"]') as HTMLButtonElement | null,
     bannerOverwrite: requireElement(document, 'banner-overwrite-button'),
     editorBody: requireElement(document, 'editor-body'),
     preview: requireElement(document, 'note-preview'),
@@ -272,6 +273,17 @@ export function createVaultController({ document, api, view, confirm = () => fal
   let searchSequence = 0;
   let contextSequence = 0;
   let searchTimer = null;
+  let updateLinksEnabled = false;
+  let externalListeners: Array<(event: { type: string; detail?: any }) => void> = [];
+  let previewRenderedHook: ((container: HTMLElement, notePath: string | null) => void) | null = null;
+  let previewResolverHook: { isResolved?: (target: string) => boolean; resolveEmbed?: (target: string, depth: number) => string | null | undefined } = {};
+  let externalSaveCopyHook: (() => void | Promise<unknown>) | null = null;
+
+  function emitExternal(type: string, detail?: any) {
+    for (const listener of [...externalListeners]) {
+      try { listener({ type, detail }); } catch { /* listener error never breaks editor */ }
+    }
+  }
 
   // The preview never navigates and never touches the filesystem: wiki-link and
   // external-link clicks are announced as `pumice:open-note` /
@@ -281,7 +293,12 @@ export function createVaultController({ document, api, view, confirm = () => fal
   const preview = createMarkdownPreview({
     document,
     container: elements.preview,
-    imageUrl: vaultImageSrc,
+    imageUrl: (path: string, notePath?: string | null) =>
+      vaultImageSrc(path, notePath ?? (state.note ? state.note.path : null)),
+    isResolved: (target: string) =>
+      previewResolverHook.isResolved ? previewResolverHook.isResolved(target) : Boolean(resolveLinkTarget(target)),
+    resolveEmbed: (target: string, depth: number) =>
+      previewResolverHook.resolveEmbed ? previewResolverHook.resolveEmbed(target, depth) : null,
   });
 
   // ---- presentation helpers -------------------------------------------------
@@ -301,9 +318,10 @@ export function createVaultController({ document, api, view, confirm = () => fal
     return files.find((file) => file && file.path === notePath) ?? null;
   }
 
-  function showBanner(message, { reload = false, overwrite = false } = {}) {
+  function showBanner(message, { reload = false, overwrite = false, saveCopy = false } = {}) {
     elements.bannerText.textContent = message;
     elements.bannerReload.hidden = !reload;
+    if (elements.bannerSaveCopy) elements.bannerSaveCopy.hidden = !saveCopy;
     elements.bannerOverwrite.hidden = !overwrite;
     elements.banner.hidden = false;
   }
@@ -312,6 +330,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.banner.hidden = true;
     elements.bannerText.textContent = '';
     elements.bannerReload.hidden = false;
+    if (elements.bannerSaveCopy) elements.bannerSaveCopy.hidden = true;
     elements.bannerOverwrite.hidden = true;
   }
 
@@ -357,6 +376,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
   function refreshPreview() {
     if (destroyed || !state.note || state.mode === 'source') return;
     preview.render(elements.textarea.value, state.note.path);
+    if (previewRenderedHook) previewRenderedHook(elements.preview, state.note.path);
   }
 
   function setMode(mode) {
@@ -371,6 +391,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (state.mode === 'source') preview.clear();
     else refreshPreview();
     updateButtons();
+    emitExternal('mode-changed', { mode });
     return true;
   }
 
@@ -384,6 +405,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       if (dirty) setStatus('Unsaved changes', 'warning');
       else setStatus(`Editing ${displayPath(state.note.path)}`, 'ready');
     }
+    emitExternal('dirty-changed', { path: state.note?.path ?? null, dirty, saving: state.saving });
   }
 
   function markActive(relPath) {
@@ -437,11 +459,12 @@ export function createVaultController({ document, api, view, confirm = () => fal
     setStatusMeta(STATUS_META_UTF8);
     hideBanner();
     if (state.note.eol.style === 'mixed') {
-      showBanner('This note has mixed line endings. Pumice cannot save edits without risking changes to untouched endings. Use another editor or copy any draft elsewhere.', {});
+      showBanner('This note has mixed line endings. Pumice cannot save edits without risking changes to untouched endings. Use another editor or save a copy.', { saveCopy: Boolean(externalSaveCopyHook) });
     }
     markActive(note.path);
     setDirty(false, { updateStatus: false });
     updateButtons();
+    emitExternal('note-applied', { note: state.note });
   }
 
   function errorMessage(result, fallback) {
@@ -561,10 +584,11 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (!Array.isArray(files)) {
       return { ok: false, error: result?.error ?? { code: 'BRIDGE_ERROR' } };
     }
-    state.vault = { ...state.vault, files };
+    state.vault = { ...state.vault, files, warnings: Array.isArray(result.warnings) ? result.warnings : state.vault.warnings };
     view.setVault({ name: state.vault.name, files, folders: [...state.folders] });
     markActive(state.note ? state.note.path : null);
-    return { ok: true, files };
+    emitExternal('list-refreshed', { files, warnings: result.warnings ?? [] });
+    return { ok: true, files, warnings: result.warnings ?? [] };
   }
 
   function folderKey(folderPath) {
@@ -706,7 +730,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return { ok: false, error: { code: 'INVALID_PATH', message: 'Enter a note path.' } };
     }
 
-    const result = await callApi(api.renameNote, from, toPath);
+    const result = updateLinksEnabled
+      ? await callApi(api.renameNote, from, toPath, { updateLinks: true })
+      : await callApi(api.renameNote, from, toPath);
     if (!result?.ok) {
       const message = notePathErrorMessage(result, 'rename');
       setStatus(`Could not rename ${displayPath(from)}: ${message}`, 'error');
@@ -747,11 +773,15 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const dirtyNote = state.note && state.note.path === renamedPath && state.dirty
       ? ' — unsaved edits are still unsaved'
       : '';
+    const linksNote = Number(result.updatedLinks) > 0
+      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
+      : '';
     setStatus(
-      `Renamed ${displayPath(from)} to ${displayPath(renamedPath)}` +
+      `Renamed ${displayPath(from)} to ${displayPath(renamedPath)}${linksNote}` +
         `${dirtyNote}${changedOnDisk ? ' — the file changed on disk during the rename' : ''}${refreshNote}`,
       refreshed.ok && !changedOnDisk ? 'ready' : 'warning',
     );
+    emitExternal('note-renamed', { from, to: renamedPath, updatedLinks: result.updatedLinks ?? 0 });
     return result;
   }
 
@@ -770,7 +800,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const problem = pathProblem(to);
     if (problem) return { ok: false, error: { code: 'INVALID_PATH', message: problem } };
 
-    const result = await callApi(api.moveNote, from, to);
+    const result = updateLinksEnabled
+      ? await callApi(api.moveNote, from, to, { updateLinks: true })
+      : await callApi(api.moveNote, from, to);
     if (!result?.ok) {
       setStatus(`Could not move ${displayPath(from)}: ${lifecycleErrorMessage(result, 'note')}`, 'error');
       return result;
@@ -796,10 +828,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const dirtyNote = state.note && state.note.path === movedPath && state.dirty
       ? ' — unsaved edits are still unsaved'
       : '';
+    const linksNote = Number(result.updatedLinks) > 0
+      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
+      : '';
     setStatus(
-      `Moved ${displayPath(from)} to ${displayPath(movedPath)}${dirtyNote}${refreshNote}`,
+      `Moved ${displayPath(from)} to ${displayPath(movedPath)}${linksNote}${dirtyNote}${refreshNote}`,
       refreshed.ok ? 'ready' : 'warning',
     );
+    emitExternal('note-renamed', { from, to: movedPath, updatedLinks: result.updatedLinks ?? 0 });
     return result;
   }
 
@@ -838,7 +874,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     if (isOpen) resetEditor();
     const refreshed = await refreshFileList();
     const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
-    setStatus(`Deleted ${displayPath(notePath)}${refreshNote}`, refreshed.ok ? 'ready' : 'warning');
+    const verb = result.trashed === true ? 'Moved to Trash:' : 'Deleted';
+    setStatus(`${verb} ${displayPath(notePath)}${refreshNote}`, refreshed.ok ? 'ready' : 'warning');
+    emitExternal('note-deleted', { path: notePath, trashed: Boolean(result.trashed) });
     return result;
   }
 
@@ -880,7 +918,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const problem = pathProblem(to, { folder: true });
     if (problem) return { ok: false, error: { code: 'INVALID_PATH', message: problem } };
 
-    const result = await callApi(api.renameFolder, from, to);
+    const result = updateLinksEnabled
+      ? await callApi(api.renameFolder, from, to, { updateLinks: true })
+      : await callApi(api.renameFolder, from, to);
     if (!result?.ok) {
       setStatus(`Could not rename folder ${displayPath(from)}: ${lifecycleErrorMessage(result, 'folder')}`, 'error');
       return result;
@@ -899,10 +939,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
     const refreshed = await refreshFileList();
     const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
+    const linksNote = Number(result.updatedLinks) > 0
+      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
+      : '';
     setStatus(
-      `Renamed folder ${displayPath(from)} to ${displayPath(folderPath)}${refreshNote}`,
+      `Renamed folder ${displayPath(from)} to ${displayPath(folderPath)}${linksNote}${refreshNote}`,
       refreshed.ok ? 'ready' : 'warning',
     );
+    emitExternal('folder-renamed', { from, to: folderPath, updatedLinks: result.updatedLinks ?? 0 });
     return result;
   }
 
@@ -956,7 +1000,9 @@ export function createVaultController({ document, api, view, confirm = () => fal
     forgetFoldersUnder(folderPath);
     const refreshed = await refreshFileList();
     const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
-    setStatus(`Deleted folder ${displayPath(folderPath)}${refreshNote}`, refreshed.ok ? 'ready' : 'warning');
+    const verb = result.trashed === true ? 'Moved folder to Trash:' : 'Deleted folder';
+    setStatus(`${verb} ${displayPath(folderPath)}${refreshNote}`, refreshed.ok ? 'ready' : 'warning');
+    emitExternal('folder-deleted', { path: folderPath, trashed: Boolean(result.trashed) });
     return result;
   }
 
@@ -1460,13 +1506,20 @@ export function createVaultController({ document, api, view, confirm = () => fal
       const label = typeof backlink.text === 'string' && backlink.text.trim() !== ''
         ? backlink.text
         : displayPath(path);
-      elements.backlinkList.append(linkButton({
+      const item = linkButton({
         label,
         meta: `${displayPath(path)} · line ${backlink.line ?? '?'}`,
         target: path,
         line: backlink.line,
         resolved: Boolean(listedFile(path)),
-      }));
+      });
+      if (typeof backlink.snippet === 'string' && backlink.snippet.trim() !== '') {
+        const snippet = document.createElement('span');
+        snippet.className = 'link-snippet';
+        snippet.textContent = backlink.snippet.trim();
+        item.querySelector('button')?.append(snippet);
+      }
+      elements.backlinkList.append(item);
     }
     if (elements.backlinkList.childElementCount === 0) {
       elements.backlinksEmpty.textContent = 'No notes link here.';
@@ -1541,7 +1594,12 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
     const count = Array.isArray(result.vault.files) ? result.vault.files.length : 0;
     const noun = count === 1 ? 'note' : 'notes';
-    setStatus(`Opened ${displayName(result.vault.name)} · ${count} ${noun}`, 'ready');
+    const warnings = Array.isArray(result.vault.warnings) ? result.vault.warnings : [];
+    const warningSuffix = warnings.length > 0
+      ? ` · ${warnings.length} unreadable ${warnings.length === 1 ? 'folder' : 'folders'} skipped`
+      : '';
+    setStatus(`Opened ${displayName(result.vault.name)} · ${count} ${noun}${warningSuffix}`, warnings.length > 0 ? 'warning' : 'ready');
+    emitExternal('vault-opened', { vault: result.vault });
     return result;
   }
 
@@ -1612,7 +1670,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const { path: notePath, version } = savedNote;
     const editorText = normalizeEol(elements.textarea.value);
     if (savedNote.eol.style === 'mixed' && editorText !== savedNote.normalized) {
-      showBanner('This note has mixed line endings. Saving edits could change untouched endings, so Pumice refused the save. Your draft remains here; copy it elsewhere and use an editor that preserves mixed line endings.', {});
+      showBanner('This note has mixed line endings. Saving edits could change untouched endings, so Pumice refused the save. Your draft remains here; save a copy or use an editor that preserves mixed line endings.', { saveCopy: Boolean(externalSaveCopyHook) });
       setStatus('Save refused — mixed line endings', 'warning');
       return { ok: false, error: { code: 'MIXED_LINE_ENDINGS' } };
     }
@@ -1656,6 +1714,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       );
       updateButtons();
       refreshNoteContext();
+      emitExternal('note-saved', { note: state.note });
       return result;
     }
 
@@ -1666,8 +1725,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
       const why = error.reason === 'deleted' ? 'was deleted on disk' : 'changed on disk';
       showBanner(
         `“${displayPath(notePath)}” ${why} since you opened it. Nothing was overwritten. ` +
-          'Reload the note from disk, or overwrite it with the version in this editor.',
-        { reload: true, overwrite: true },
+          'Reload the note from disk, save a copy, or overwrite it with the version in this editor.',
+        { reload: true, overwrite: true, saveCopy: Boolean(externalSaveCopyHook) },
       );
       setStatus('Note changed on disk — not saved', 'warning');
     } else if (error.code === 'INVALID_ENCODING') {
@@ -2032,7 +2091,12 @@ export function createVaultController({ document, api, view, confirm = () => fal
   elements.pathForm.addEventListener('submit', handlePathSubmit);
   elements.pathCancel.addEventListener('click', handlePathCancelClick);
   elements.pathDialog.addEventListener('close', handlePathDialogClose);
+  function handleSaveCopyClick() {
+    if (externalSaveCopyHook) void externalSaveCopyHook();
+  }
+
   elements.bannerReload.addEventListener('click', handleReloadClick);
+  if (elements.bannerSaveCopy) elements.bannerSaveCopy.addEventListener('click', handleSaveCopyClick);
   elements.bannerOverwrite.addEventListener('click', handleOverwriteClick);
   for (const button of Object.values(elements.modeButtons)) {
     button.addEventListener('click', handleModeClick);
@@ -2074,6 +2138,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     elements.pathCancel.removeEventListener('click', handlePathCancelClick);
     elements.pathDialog.removeEventListener('close', handlePathDialogClose);
     elements.bannerReload.removeEventListener('click', handleReloadClick);
+    if (elements.bannerSaveCopy) elements.bannerSaveCopy.removeEventListener('click', handleSaveCopyClick);
     elements.bannerOverwrite.removeEventListener('click', handleOverwriteClick);
     for (const button of Object.values(elements.modeButtons)) {
       button.removeEventListener('click', handleModeClick);
@@ -2123,7 +2188,10 @@ export function createVaultController({ document, api, view, confirm = () => fal
     deleteFolder,
     deleteNote,
     destroy,
+    getActiveNote: () => state.note,
+    getDraftText: () => elements.textarea.value,
     getState,
+    getVault: () => state.vault,
     moveNote,
     openFileMenu,
     jumpToLine,
@@ -2131,12 +2199,40 @@ export function createVaultController({ document, api, view, confirm = () => fal
     openPathDialog,
     openVault,
     overwrite,
+    refreshFileList,
     refreshNoteContext,
+    refreshPreview,
     reload,
     renameFolder,
     renameNote,
+    resolveLinkTarget,
     save,
     search,
+    setDraftText: (nextText: string, { triggerInput = true } = {}) => {
+      elements.textarea.value = nextText;
+      if (triggerInput && state.note) {
+        setDirty(normalizeEol(elements.textarea.value) !== state.note.normalized);
+        refreshPreview();
+      }
+    },
     setMode,
+    setPreviewHooks: (hooks: {
+      onRendered?: ((container: HTMLElement, notePath: string | null) => void) | null;
+      isResolved?: (target: string) => boolean;
+      resolveEmbed?: (target: string, depth: number) => string | null | undefined;
+      onSaveCopy?: (() => void | Promise<unknown>) | null;
+    }) => {
+      if ('onRendered' in hooks) previewRenderedHook = hooks.onRendered ?? null;
+      if ('isResolved' in hooks) previewResolverHook.isResolved = hooks.isResolved;
+      if ('resolveEmbed' in hooks) previewResolverHook.resolveEmbed = hooks.resolveEmbed;
+      if ('onSaveCopy' in hooks) externalSaveCopyHook = hooks.onSaveCopy ?? null;
+    },
+    setStatus,
+    setUpdateLinks: (enabled: boolean) => { updateLinksEnabled = Boolean(enabled); },
+    showBanner,
+    subscribe: (listener: (event: { type: string; detail?: any }) => void) => {
+      externalListeners.push(listener);
+      return () => { externalListeners = externalListeners.filter((fn) => fn !== listener); };
+    },
   };
 }

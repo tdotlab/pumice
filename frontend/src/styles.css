@@ -2844,3 +2844,84 @@ kbd {
     text-decoration: underline !important;
   }
 }
+
+/* Wave 2 integration hosts ------------------------------------------------ */
+
+.cm-editor-host {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.cm-editor-host[hidden] {
+  display: none;
+}
+
+.cm-editor-host .cm-editor {
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.editor-body.is-split .cm-editor-host {
+  flex: 1 1 50%;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.link-snippet {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.global-graph-backdrop {
+  align-items: center;
+  padding: 4vh 4vw;
+}
+
+.global-graph-panel {
+  width: min(1100px, 92vw);
+  height: min(760px, 86vh);
+  max-height: 86vh;
+}
+
+.global-graph-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.global-graph-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.global-graph-host {
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
+}
+
+.settings-import-hint {
+  margin: 0 18px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.settings-import-hint p {
+  margin: 0 0 8px;
+}
