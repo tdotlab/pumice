@@ -793,4 +793,33 @@ test('math, mermaid placeholders and enhanceRenderedMarkdown work safely', async
   assert.ok(container.querySelector('code.hljs'), 'highlight.js applied');
   assert.equal(container.querySelector('.math-inline').getAttribute('data-math-rendered'), 'true');
   assert.equal(container.querySelector('.math-block').getAttribute('data-math-rendered'), 'true');
+  assert.ok(container.querySelector('math'), 'KaTeX outputs CSP-safe MathML');
+});
+
+test('reading view strips leading YAML frontmatter and preserves exact task lines after comments', async () => {
+  const dom = await loadShellDom();
+  const doc = dom.window.document;
+  const source = [
+    '---',
+    'title: Showcase',
+    'tags: [qa, test]',
+    '---',
+    '',
+    '%% multi-line',
+    '- [ ] ignored comment task',
+    '%%',
+    '',
+    '- [ ] real task on line 10',
+    '- [x] done task on line 11',
+  ].join('\n');
+  const html = renderMarkdown(source, { document: doc });
+  const container = doc.querySelector('[data-testid="note-preview"]');
+  container.innerHTML = html;
+
+  assert.doesNotMatch(container.textContent, /title:\s*Showcase/);
+  assert.equal(container.querySelectorAll('hr').length, 0);
+  const boxes = [...container.querySelectorAll('.task-checkbox')];
+  assert.equal(boxes.length, 2);
+  assert.equal(boxes[0].getAttribute('data-task-line'), '10');
+  assert.equal(boxes[1].getAttribute('data-task-line'), '11');
 });

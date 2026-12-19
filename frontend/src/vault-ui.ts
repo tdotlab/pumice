@@ -107,6 +107,36 @@ export function byteOffsetToStringIndex(text, byteOffset) {
   return index;
 }
 
+/**
+ * Extract optional `tag:<name>` and `path:<prefix>` filter tokens from a
+ * search box string without changing plain literal queries.
+ */
+export function parseSearchInput(rawText: string): {
+  text: string;
+  pathFilter?: string;
+  tagFilter?: string;
+} {
+  let tagFilter: string | undefined;
+  let pathFilter: string | undefined;
+  const remaining: string[] = [];
+  for (const token of rawText.split(/\s+/)) {
+    if (!token) continue;
+    if (/^tag:[^\s]+$/i.test(token)) {
+      tagFilter = token.slice(4).replace(/^#+/, '');
+    } else if (/^path:[^\s]+$/i.test(token)) {
+      pathFilter = token.slice(5);
+    } else {
+      remaining.push(token);
+    }
+  }
+  const out: { text: string; pathFilter?: string; tagFilter?: string } = {
+    text: remaining.join(' '),
+  };
+  if (pathFilter) out.pathFilter = pathFilter;
+  if (tagFilter) out.tagFilter = tagFilter;
+  return out;
+}
+
 /** 1-based line number to a string index at that line's start. */
 export function lineStartIndex(text, lineNumber) {
   const value = typeof text === 'string' ? text : '';
@@ -1241,12 +1271,17 @@ export function createVaultController({ document, api, view, confirm = () => fal
       setSearchState('Search is not available in this build.', 'error');
       return { ok: false, error: { code: 'UNAVAILABLE' } };
     }
+    const parsed = parseSearchInput(text);
+    const hasFilter = Boolean(parsed.tagFilter || parsed.pathFilter);
+    const payload: Record<string, unknown> = {
+      text: hasFilter ? parsed.text : text,
+      caseSensitive: elements.searchCase.checked === true,
+    };
+    if (parsed.tagFilter) payload.tagFilter = parsed.tagFilter;
+    if (parsed.pathFilter) payload.pathFilter = parsed.pathFilter;
     const sequence = ++searchSequence;
     setSearchState('Searching…', 'searching');
-    const result = await callApi(api.searchNotes, {
-      text,
-      caseSensitive: elements.searchCase.checked === true,
-    });
+    const result = await callApi(api.searchNotes, payload);
     if (destroyed || sequence !== searchSequence || state.searchText !== text) {
       return { ok: false, ignored: true };
     }
@@ -1714,8 +1749,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
       );
       updateButtons();
       refreshNoteContext();
-      emitExternal('note-saved', { note: state.note });
-      return result;
+    emitExternal('note-saved', { note: state.note });
+    return result;
     }
 
     setDirty(normalizeEol(elements.textarea.value) !== state.note.normalized, { updateStatus: false });

@@ -112,19 +112,32 @@ export function extractHeadings(markdown: string): OutlineHeading[] {
  */
 export function parseFrontmatterYaml(markdown: string): ParsedFrontmatter {
   const eol: '\n' | '\r\n' = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const hasLoneCr = /\r(?!\n)/.test(markdown);
   const normalized = markdown.replace(/\r\n/g, '\n');
   if (!normalized.startsWith('---\n') && normalized !== '---') {
     return { hasFrontmatter: false, entries: [], body: markdown, eol, unknownLines: [] };
   }
   const rest = normalized.slice(4);
-  const endMatch = rest.match(/(?:^|\n)---(?:\n|$)/);
+  const endMatch = rest.match(/(?:^|\n)(?:---|\.\.\.)(?:\n|$)/);
   if (!endMatch || endMatch.index === undefined) {
     return { hasFrontmatter: false, entries: [], body: markdown, eol, unknownLines: [] };
   }
 
   const yamlBlock = rest.slice(0, endMatch.index);
   const afterClose = rest.slice(endMatch.index + endMatch[0].length);
-  const body = eol === '\r\n' ? afterClose.replace(/\n/g, '\r\n') : afterClose;
+  // Preserve body bytes verbatim (including lone `\r` if any).
+  const rawBody = (() => {
+    if (hasLoneCr) {
+      // Find the exact closing delimiter in the original string.
+      const origRest = markdown.slice(markdown.indexOf('\n') + 1);
+      const origEnd = origRest.match(/(?:^|\n)(?:---|\.\.\.)(?:\r?\n|$)/);
+      if (origEnd && origEnd.index !== undefined) {
+        return origRest.slice(origEnd.index + origEnd[0].length);
+      }
+    }
+    return eol === '\r\n' ? afterClose.replace(/\n/g, '\r\n') : afterClose;
+  })();
+  const body = rawBody;
   const lines = yamlBlock === '' ? [] : yamlBlock.split('\n');
 
   const entries: PropertyEntry[] = [];

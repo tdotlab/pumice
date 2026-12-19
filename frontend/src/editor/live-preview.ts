@@ -174,6 +174,20 @@ function buildLivePreviewDecorations(
 
   let inFence = false;
   let fenceChar = '';
+  let inCalloutBody = false;
+
+  // Detect leading YAML frontmatter block (`---` ... `---` or `...`) so it is
+  // never decorated as `<hr>`, huge headings, or underlined Markdown links.
+  let frontmatterEndLine = 0;
+  if (doc.lines >= 2 && doc.line(1).text.trim() === '---') {
+    for (let ln = 2; ln <= doc.lines; ln += 1) {
+      const marker = doc.line(ln).text.trim();
+      if (marker === '---' || marker === '...') {
+        frontmatterEndLine = ln;
+        break;
+      }
+    }
+  }
 
   const push = (from: number, to: number, deco: Decoration, side = 0) => {
     pending.push({ from, to, side, deco });
@@ -182,6 +196,11 @@ function buildLivePreviewDecorations(
   for (let ln = 1; ln <= doc.lines; ln += 1) {
     const line = doc.line(ln);
     const text = line.text;
+
+    if (ln <= frontmatterEndLine) {
+      push(line.from, line.from, Decoration.line({ class: 'cm-lp-frontmatter' }), -1);
+      continue;
+    }
 
     const fenceMatch = FENCE_RE.exec(text);
     if (fenceMatch) {
@@ -219,6 +238,7 @@ function buildLivePreviewDecorations(
     const calloutMatch = CALLOUT_RE.exec(text);
     if (calloutMatch) {
       const kind = calloutMatch[3].toLowerCase();
+      inCalloutBody = true;
       push(line.from, line.from, Decoration.line({ class: `cm-lp-callout cm-lp-callout-${kind}` }), -1);
       if (!isActive) {
         push(line.from, line.from + calloutMatch[1].length, Decoration.replace({}));
@@ -230,21 +250,31 @@ function buildLivePreviewDecorations(
       }
     } else if (BLOCKQUOTE_RE.test(text)) {
       const quoteMatch = BLOCKQUOTE_RE.exec(text)!;
-      push(line.from, line.from, Decoration.line({ class: 'cm-lp-blockquote' }), -1);
+      push(
+        line.from,
+        line.from,
+        Decoration.line({ class: inCalloutBody ? 'cm-lp-callout-body' : 'cm-lp-blockquote' }),
+        -1,
+      );
       if (!isActive) {
         push(line.from, line.from + quoteMatch[1].length, Decoration.replace({}));
       }
+    } else {
+      inCalloutBody = false;
     }
 
-    // Task checkboxes (always clickable even on active line, replacing only `[ ]` / `[x]`).
+    // Task checkboxes (hide the leading `- ` bullet prefix when inactive so
+    // the checkbox reads cleanly without a stray hyphen).
     const taskMatch = TASK_RE.exec(text);
     if (taskMatch) {
       const checked = taskMatch[3].toLowerCase() === 'x';
       const boxFrom = line.from + taskMatch[1].length;
       const boxTo = boxFrom + taskMatch[2].length;
       if (!isActive) {
+        const leadingIndent = /^\s*(?:>\s*)*/.exec(taskMatch[1])?.[0] ?? '';
+        const replaceFrom = line.from + leadingIndent.length;
         push(
-          boxFrom,
+          replaceFrom,
           boxTo,
           Decoration.replace({ widget: new CheckboxWidget(checked, ln, toggleTask) }),
         );

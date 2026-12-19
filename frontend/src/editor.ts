@@ -282,7 +282,11 @@ export class PumiceEditor {
     });
   }
 
-  setDocument(text: string, lineEnding?: LineEnding): void {
+  setDocument(
+    text: string,
+    lineEnding?: LineEnding,
+    options: { preserveHistory?: boolean; preserveSelection?: boolean } = {},
+  ): void {
     const source = typeof text === 'string' ? text : '';
     this.mixedInfo = detectMixedLineEndings(source);
     this.lineEnding = lineEnding ?? this.mixedInfo.primary;
@@ -296,14 +300,28 @@ export class PumiceEditor {
 
     this.suppressChange = true;
     try {
-      const currentLen = this.view.state.doc.length;
-      this.view.dispatch({
-        changes: { from: 0, to: currentLen, insert: source },
-        effects: this.lineSeparatorCompartment.reconfigure(
-          EditorState.lineSeparator.of(lineSeparatorFor(this.lineEnding)),
-        ),
-        selection: { anchor: 0 },
-      });
+      if (options.preserveHistory) {
+        const currentLen = this.view.state.doc.length;
+        const prevAnchor = this.view.state.selection.main.anchor;
+        const nextAnchor = options.preserveSelection ? Math.min(prevAnchor, source.length) : 0;
+        this.view.dispatch({
+          changes: { from: 0, to: currentLen, insert: source },
+          effects: this.lineSeparatorCompartment.reconfigure(
+            EditorState.lineSeparator.of(lineSeparatorFor(this.lineEnding)),
+          ),
+          selection: { anchor: nextAnchor },
+        });
+      } else {
+        // Recreate EditorState on note switch so Undo (Ctrl+Z) can never leak
+        // a previous note's content into the newly opened note.
+        this.view.setState(
+          EditorState.create({
+            doc: source,
+            selection: { anchor: 0 },
+            extensions: this.buildExtensions(),
+          }),
+        );
+      }
     } finally {
       this.suppressChange = false;
     }

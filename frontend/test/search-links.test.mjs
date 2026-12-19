@@ -552,3 +552,14 @@ test('the context panels are cleared when the vault is replaced', async () => {
   assert.equal(q('frontmatter-list').children.length, 0);
   assert.equal(q('search-input').value, '');
 });
+
+test('parseSearchInput extracts tag: and path: filters while preserving plain queries', async () => {
+  const { parseSearchInput } = await import('../src/vault-ui.ts');
+  assert.deepEqual(parseSearchInput('plain query'), { text: 'plain query' });
+  assert.deepEqual(parseSearchInput('tag:garden/beds '), { text: '', tagFilter: 'garden/beds' });
+  assert.deepEqual(parseSearchInput('path:notes/ water tag:#todo'), {
+    text: 'water',
+    pathFilter: 'notes/',
+    tagFilter: 'todo',
+  });
+});

@@ -562,7 +562,7 @@ test('beforeunload is only cancelled while the editor has unsaved changes', asyn
   const dirty = dispatch();
   assert.equal(dirty.defaultPrevented, true, 'a dirty editor must block the close');
   // The handler also sets event.returnValue for engines that read the legacy
-  // string; setting it (or preventing default) is what Electron observes.
+  // Setting returnValue (or preventing default) signals the browser close guard.
   assert.equal(dirty.returnValue, false, 'a cancelled beforeunload reports returnValue false');
 
   textarea.value = '# Daily\n';

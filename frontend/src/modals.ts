@@ -482,15 +482,14 @@ export function createModalManager(doc: Document, root: HTMLElement): ModalManag
           } else {
             titleWrap.textContent = res.item.label;
           }
+          li.append(titleWrap);
 
           if (res.item.category) {
             const cat = doc.createElement('span');
-            cat.className = 'picker-cmd-cat';
+            cat.className = 'picker-row-meta picker-cmd-cat';
             cat.textContent = res.item.category;
-            titleWrap.prepend(cat);
+            li.append(cat);
           }
-
-          li.append(titleWrap);
 
           if (res.item.hotkey) {
             const kbd = doc.createElement('kbd');

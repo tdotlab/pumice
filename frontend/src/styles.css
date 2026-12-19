@@ -141,6 +141,10 @@
 
 /* Base reset --------------------------------------------------------------- */
 
+[hidden] {
+  display: none !important;
+}
+
 *,
 *::before,
 *::after {
@@ -1471,6 +1475,41 @@ kbd {
   cursor: pointer;
 }
 
+.note-preview .task-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-right: 7px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: -2px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.note-preview .task-checkbox:hover {
+  border-color: var(--accent);
+}
+
+.note-preview .task-checkbox:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.note-preview .task-checkbox.is-checked,
+.note-preview .task-checkbox[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
 /* Links & Wikilinks */
 .note-preview a {
   color: var(--accent);
@@ -1643,6 +1682,8 @@ kbd {
   border: 1px solid var(--border-subtle);
   text-align: left;
   vertical-align: top;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .note-preview th {
@@ -1665,20 +1706,97 @@ kbd {
   background: var(--bg-elevated);
 }
 
-.note-preview .katex-display {
+.note-preview .katex-display,
+.note-preview .math-block {
+  display: block;
   overflow-x: auto;
-  padding: 8px 0;
+  padding: 10px 0;
+  text-align: center;
+  font-size: 1.08em;
 }
 
-.note-preview .mermaid-container {
+.note-preview .math-inline,
+.note-preview .math-block {
+  color: var(--text-primary);
+}
+
+.note-preview math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "DejaVu Math TeX Gyre", serif;
+}
+
+.note-preview .mermaid-container,
+.note-preview .mermaid-diagram {
   display: flex;
   justify-content: center;
-  padding: 14px;
+  padding: 16px;
+  margin: 0 0 14px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-elevated);
   overflow-x: auto;
 }
+
+.note-preview .mermaid-diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.note-preview .mermaid-diagram .node rect,
+.note-preview .mermaid-diagram .node circle,
+.note-preview .mermaid-diagram .node ellipse,
+.note-preview .mermaid-diagram .node polygon {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 1.5px;
+}
+
+.note-preview .mermaid-diagram .edgePath .path,
+.note-preview .mermaid-diagram .flowchart-link {
+  stroke: var(--text-secondary);
+  stroke-width: 1.5px;
+  fill: none;
+}
+
+.note-preview .mermaid-diagram marker path {
+  fill: var(--text-secondary);
+  stroke: var(--text-secondary);
+}
+
+.note-preview .mermaid-diagram text,
+.note-preview .mermaid-diagram .nodeLabel,
+.note-preview .mermaid-diagram .edgeLabel {
+  fill: var(--text-primary);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+
+.note-preview .mermaid-diagram .edgeLabel rect {
+  fill: var(--bg-elevated);
+  stroke: none;
+}
+
+/* Syntax highlighting (Warm Tuff / Basalt mineral tokens) */
+.note-preview .hljs-comment,
+.note-preview .hljs-quote { color: var(--text-muted); font-style: italic; }
+.note-preview .hljs-keyword,
+.note-preview .hljs-selector-tag,
+.note-preview .hljs-built_in { color: var(--accent); font-weight: 600; }
+.note-preview .hljs-string,
+.note-preview .hljs-attr,
+.note-preview .hljs-attribute { color: var(--accent-warm); }
+.note-preview .hljs-number,
+.note-preview .hljs-literal,
+.note-preview .hljs-symbol { color: #2f7d5b; }
+[data-theme="dark"] .note-preview .hljs-number,
+[data-theme="dark"] .note-preview .hljs-literal,
+[data-theme="dark"] .note-preview .hljs-symbol { color: #7cc09e; }
+.note-preview .hljs-title,
+.note-preview .hljs-section,
+.note-preview .hljs-name,
+.note-preview .hljs-type { color: var(--accent-strong); font-weight: 600; }
+.note-preview .hljs-variable,
+.note-preview .hljs-template-variable { color: var(--text-primary); }
 
 .note-preview .footnotes {
   margin-top: 28px;
@@ -2506,15 +2624,19 @@ kbd {
   white-space: nowrap;
 }
 
+.picker-cmd-row .picker-row-title {
+  flex: 1 1 auto;
+  text-align: left;
+}
+
 .picker-cmd-cat {
   color: var(--text-muted);
   font-weight: 400;
-  margin-right: 6px;
+  flex: 0 0 auto;
 }
 
 .picker-cmd-cat::after {
-  content: "›";
-  margin-left: 6px;
+  content: none;
 }
 
 .picker-cmd-icon {
@@ -2536,7 +2658,8 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   gap: 14px;
-  padding: 8px 16px;
+  margin-top: 6px;
+  padding: 10px 16px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
   color: var(--text-muted);
@@ -2909,7 +3032,71 @@ kbd {
 .global-graph-host {
   flex: 1 1 0;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 14px 14px;
+  gap: 8px;
   position: relative;
+}
+
+.local-graph-host {
+  display: flex;
+  flex-direction: column;
+  min-height: 260px;
+  height: 300px;
+}
+
+.graph-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.graph-control-row {
+  flex: 1 1 180px;
+}
+
+.graph-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+/* Live Preview frontmatter & callout body */
+.cm-lp-frontmatter {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.cm-lp-callout-body {
+  font-style: normal;
+  border-left: 3px solid var(--accent-soft);
+  padding-left: 12px;
+}
+
+/* Hide redundant read-only frontmatter mirror when structured editor is present */
+[data-testid="frontmatter-panel"]:has(.props-editor-list .prop-row) [data-testid="frontmatter-list"],
+[data-testid="frontmatter-panel"]:has(.props-editor-list .prop-row) [data-testid="tag-list"] {
+  display: none;
+}
+
+/* Toolbar: avoid repeating the active filename in both breadcrumbs & title */
+.note-breadcrumbs:not(:empty) + .document-title {
+  display: none;
+}
+
+.note-breadcrumbs .breadcrumb-current {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.note-breadcrumbs .breadcrumb-part,
+.note-breadcrumbs .breadcrumb-sep {
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 
 .settings-import-hint {

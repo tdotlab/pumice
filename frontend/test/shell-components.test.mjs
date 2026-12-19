@@ -429,4 +429,14 @@ test('index.html keeps all legacy data-testids and adds 3-pane Pumice shell land
   assert.match(css, /@media print/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
   assert.match(css, /@media \(max-width: 1100px\)/);
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+});
+
+test('parseFrontmatterYaml handles ... closing delimiter and lone CR body bytes', async () => {
+  const { parseFrontmatterYaml } = await import('../src/inspector.ts');
+  const parsed = parseFrontmatterYaml('---\ntitle: Hello\n...\nLine1\rLine2');
+  assert.equal(parsed.hasFrontmatter, true);
+  assert.equal(parsed.entries[0].key, 'title');
+  assert.equal(parsed.entries[0].value, 'Hello');
+  assert.equal(parsed.body, 'Line1\rLine2');
 });

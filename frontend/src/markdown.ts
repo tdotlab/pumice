@@ -62,8 +62,31 @@ const SANITIZE_CONFIG = {
 
 const SVG_SANITIZE_CONFIG = {
   USE_PROFILES: { svg: true, svgFilters: false },
-  FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed', 'animate', 'set'],
-  FORBID_ATTR: ['style'],
+  FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed', 'animate', 'set', 'style'],
+  FORBID_ATTR: ['style', 'onclick', 'onload', 'onerror', 'onmouseover', 'onfocus'],
+  ADD_ATTR: [
+    'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin',
+    'marker-end', 'marker-start', 'transform', 'text-anchor', 'dominant-baseline',
+    'font-size', 'font-family', 'font-weight', 'opacity', 'fill-opacity', 'stroke-opacity',
+    'rx', 'ry', 'd', 'points', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r',
+    'width', 'height', 'viewBox', 'preserveAspectRatio', 'class', 'id', 'aria-roledescription',
+  ],
+};
+
+const MATHML_SANITIZE_CONFIG = {
+  ADD_TAGS: [
+    'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'msubsup',
+    'mfrac', 'msqrt', 'mroot', 'mover', 'munder', 'munderover', 'mtable', 'mtr',
+    'mtd', 'mtext', 'mspace', 'mstyle', 'mpadded', 'mphantom', 'menclose',
+    'annotation', 'span',
+  ],
+  ADD_ATTR: [
+    'class', 'aria-hidden', 'display', 'xmlns', 'encoding', 'mathvariant',
+    'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'accent', 'accentunder',
+    'columnalign', 'rowspacing', 'columnspacing', 'linethickness', 'scriptlevel',
+  ],
+  FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed'],
+  FORBID_ATTR: ['style', 'onclick', 'onload', 'onerror'],
 };
 
 const CALLOUT_ALIASES: Record<string, string> = {
@@ -390,7 +413,27 @@ interface TaskLineEntry {
 
 const TASK_LINE_RE = /^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s|$)/;
 
-function indexTaskLines(markdown: string): TaskLineEntry[] {
+/**
+ * Strip a leading YAML frontmatter block (`---` ... `---` or `...`) so Reading
+ * view never renders raw YAML as `<hr>` + heading text. Returns the stripped
+ * body and the 0-based line offset to add back to source line numbers.
+ */
+export function stripLeadingFrontmatter(markdown: string): { body: string; lineOffset: number } {
+  const lines = markdown.split('\n');
+  if ((lines[0] ?? '').trim() !== '---') return { body: markdown, lineOffset: 0 };
+  for (let i = 1; i < lines.length; i += 1) {
+    const marker = lines[i].trim();
+    if (marker === '---' || marker === '...') {
+      return {
+        body: lines.slice(i + 1).join('\n'),
+        lineOffset: i + 1,
+      };
+    }
+  }
+  return { body: markdown, lineOffset: 0 };
+}
+
+function indexTaskLines(markdown: string, lineOffset = 0): TaskLineEntry[] {
   const lines = markdown.split('\n');
   const entries: TaskLineEntry[] = [];
   let inFence = false;
@@ -414,7 +457,7 @@ function indexTaskLines(markdown: string): TaskLineEntry[] {
     const match = TASK_LINE_RE.exec(line);
     if (match) {
       entries.push({
-        line: i + 1,
+        line: lineOffset + i + 1,
         checked: match[1].toLowerCase() === 'x',
       });
     }
@@ -826,9 +869,10 @@ function renderMarkdownInternal(
   },
 ): string {
   const normalized = (typeof markdown === 'string' ? markdown : '').replace(/\r\n?/g, '\n');
-  const withoutComments = stripComments(normalized);
+  const { body: withoutFrontmatter, lineOffset } = stripLeadingFrontmatter(normalized);
+  const withoutComments = stripComments(withoutFrontmatter);
+  const taskQueue = indexTaskLines(withoutComments, lineOffset);
   const { body, definitions } = extractFootnoteDefinitions(withoutComments);
-  const taskQueue = indexTaskLines(body);
 
   const ctx: RenderContext = {
     document: options.document,
@@ -1048,14 +1092,9 @@ export async function enhanceRenderedMarkdown(
               throwOnError: false,
               trust: false,
               strict: 'ignore',
-              output: 'html',
+              output: 'mathml',
             });
-            el.innerHTML = sanitizerFor(doc).sanitize(rendered, {
-              ADD_TAGS: ['span'],
-              ADD_ATTR: ['class', 'aria-hidden'],
-              FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed'],
-              FORBID_ATTR: ['style'],
-            });
+            el.innerHTML = sanitizerFor(doc).sanitize(rendered, MATHML_SANITIZE_CONFIG);
             el.setAttribute('data-math-rendered', 'true');
           } catch {
             el.setAttribute('data-math-error', 'true');
@@ -1076,10 +1115,36 @@ export async function enhanceRenderedMarkdown(
       try {
         const mod = await import('mermaid');
         const mermaid = mod.default ?? mod;
+        const isDark = options.theme === 'dark';
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
-          theme: options.theme === 'dark' ? 'dark' : 'default',
+          theme: 'base',
+          darkMode: isDark,
+          sequence: { useMaxWidth: true },
+          themeVariables: isDark
+            ? {
+                background: 'transparent',
+                primaryColor: '#2a3334',
+                primaryTextColor: '#e7e2da',
+                primaryBorderColor: '#63b0b3',
+                lineColor: '#9e9589',
+                secondaryColor: '#24211e',
+                tertiaryColor: '#1f1d1b',
+                textColor: '#e7e2da',
+                fontFamily: 'ui-sans-serif, system-ui, sans-serif',
+              }
+            : {
+                background: 'transparent',
+                primaryColor: '#e7f0f0',
+                primaryTextColor: '#24211d',
+                primaryBorderColor: '#2f6b6e',
+                lineColor: '#6f675e',
+                secondaryColor: '#f3eee6',
+                tertiaryColor: '#faf8f4',
+                textColor: '#24211d',
+                fontFamily: 'ui-sans-serif, system-ui, sans-serif',
+              },
         });
         for (const pre of mermaidPres) {
           const source = pre.textContent ?? '';
@@ -1087,7 +1152,30 @@ export async function enhanceRenderedMarkdown(
           const id = `pumice-mermaid-${mermaidSequence}`;
           try {
             const { svg } = await mermaid.render(id, source);
-            const cleanSvg = svgSanitizerFor(doc).sanitize(svg, SVG_SANITIZE_CONFIG);
+            // Mermaid v13 draws SVG text natively (no foreignObject). Promote
+            // safe paint/text props from inline style="..." to real SVG
+            // attributes so strict CSP (`style-src 'self'`) preserves colors.
+            const rawDoc = new (doc.defaultView?.DOMParser ?? DOMParser)().parseFromString(svg, 'image/svg+xml');
+            const safeProps = new Set([
+              'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap',
+              'stroke-linejoin', 'opacity', 'fill-opacity', 'stroke-opacity',
+              'font-size', 'font-family', 'font-weight', 'text-anchor', 'dominant-baseline',
+            ]);
+            for (const node of Array.from(rawDoc.querySelectorAll('[style]'))) {
+              const inline = node.getAttribute('style') ?? '';
+              for (const part of inline.split(';')) {
+                const colon = part.indexOf(':');
+                if (colon === -1) continue;
+                const prop = part.slice(0, colon).trim().toLowerCase();
+                const val = part.slice(colon + 1).replace(/!important/gi, '').trim();
+                if (safeProps.has(prop) && val && !/url\s*\(|expression|javascript:/i.test(val)) {
+                  node.setAttribute(prop, val);
+                }
+              }
+              node.removeAttribute('style');
+            }
+            const promotedSvg = rawDoc.documentElement ? rawDoc.documentElement.outerHTML : svg;
+            const cleanSvg = svgSanitizerFor(doc).sanitize(promotedSvg, SVG_SANITIZE_CONFIG);
             const wrapper = doc.createElement('div');
             wrapper.className = 'mermaid-diagram';
             wrapper.setAttribute('data-mermaid-rendered', 'true');

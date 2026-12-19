@@ -143,7 +143,26 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   let livePreviewActive = false;
   let syncingFromController = false;
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
+  let settingsWriteTimer: ReturnType<typeof setTimeout> | null = null;
+  let selfWriteIgnoreUntil = 0;
   let watcherUnlisten: (() => void) | null = null;
+
+  function markSelfWrite(windowMs = 1500) {
+    selfWriteIgnoreUntil = Math.max(selfWriteIgnoreUntil, Date.now() + windowMs);
+  }
+
+  function invalidateEmbedCache(targetPath?: string) {
+    if (!targetPath) {
+      embedCache.clear();
+      return;
+    }
+    const norm = stripExt(targetPath).toLowerCase();
+    for (const key of [...embedCache.keys()]) {
+      if (key === targetPath || stripExt(key).toLowerCase() === norm || key.toLowerCase().includes(norm)) {
+        embedCache.delete(key);
+      }
+    }
+  }
   let activeSidebarPane: 'files' | 'search' | 'tags' | 'bookmarks' = 'files';
   let inspectorOpen = true;
   let sidebarOpen = true;
@@ -159,7 +178,11 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     })(),
     onChange(settings) {
       if (controller.getVault() && api.writeConfig) {
-        void api.writeConfig(SETTINGS_CONFIG, { appearance: settings, vaultPrefs });
+        if (settingsWriteTimer) clearTimeout(settingsWriteTimer);
+        settingsWriteTimer = setTimeout(() => {
+          settingsWriteTimer = null;
+          void api.writeConfig?.(SETTINGS_CONFIG, { appearance: theme.getSettings(), vaultPrefs });
+        }, 250);
       }
       if (controller.getState().mode !== 'source') {
         controller.refreshPreview();
@@ -204,6 +227,21 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     ? createTabBar({
         document,
         container: tabBarHost,
+        beforeClose: async (tab) => {
+          const path = tab.path;
+          const active = controller.getActiveNote();
+          if (active && active.path === path && controller.getState().dirty) {
+            if (!modals) return false;
+            return modals.openConfirmDialog({
+              title: 'Close unsaved tab?',
+              message: `“${displayPath(path)}” has unsaved changes. Close the tab and discard them?`,
+              confirmLabel: 'Discard & close',
+              cancelLabel: 'Keep open',
+              danger: true,
+            });
+          }
+          return true;
+        },
         onSelect: (path) => {
           void controller.openNote(path);
         },
@@ -287,7 +325,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
           const currentText = getCurrentText();
           const updated = applyFrontmatterToMarkdown(currentText, entries, unknownLines);
           if (updated !== currentText) {
-            applyTextUpdate(updated);
+            applyTextUpdate(updated, { preserveHistory: true, preserveSelection: true });
           }
         },
         onTabChange: (tab) => {
@@ -302,10 +340,13 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     return controller.getDraftText();
   }
 
-  function applyTextUpdate(nextText: string) {
+  function applyTextUpdate(
+    nextText: string,
+    options: { preserveHistory?: boolean; preserveSelection?: boolean } = {},
+  ) {
     syncingFromController = true;
     try {
-      if (cmEditor) cmEditor.setDocument(nextText);
+      if (cmEditor) cmEditor.setDocument(nextText, undefined, options);
       controller.setDraftText(nextText, { triggerInput: true });
     } finally {
       syncingFromController = false;
@@ -569,7 +610,23 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       bookmarksPane?.setBookmarks(bookmarks);
     }
     if (workspaceRes?.ok && workspaceRes.data && tabBar) {
-      tabBar.restore(workspaceRes.data as any);
+      const files = new Set(((controller.getVault()?.files ?? []) as NoteSummary[]).map((f) => f.path));
+      const raw = workspaceRes.data as { version?: number; tabs?: Array<{ path: string; pinned?: boolean }>; activePath?: string | null; split?: 'none' | 'horizontal' | 'vertical' };
+      const prunedTabs = Array.isArray(raw.tabs) ? raw.tabs.filter((t) => t && files.has(t.path)) : [];
+      const prunedActive = raw.activePath && files.has(raw.activePath) ? raw.activePath : prunedTabs[0]?.path ?? null;
+      tabBar.restore({ version: 1, tabs: prunedTabs, activePath: prunedActive, split: raw.split });
+    }
+    // Check for orphaned crash-recovery drafts and surface a clear status hint.
+    if (api.listDrafts) {
+      void api.listDrafts().then((res) => {
+        if (res?.ok && Array.isArray(res.drafts) && res.drafts.length > 0) {
+          const count = res.drafts.length;
+          controller.setStatus(
+            `${count} unsaved recovery ${count === 1 ? 'draft' : 'drafts'} available — open the note to restore.`,
+            'warning',
+          );
+        }
+      });
     }
   }
 
@@ -738,6 +795,10 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   }
 
   async function insertTemplate() {
+    if (!controller.getActiveNote()) {
+      controller.setStatus('Open a note before inserting a template.', 'warning');
+      return;
+    }
     if (!controller.getVault() || !api.listTemplates || !api.readTemplate || !modals) return;
     const listed = await api.listTemplates(vaultPrefs.templatesFolder);
     if (!listed?.ok || listed.templates.length === 0) {
@@ -757,6 +818,8 @@ export function createWorkspace({ document, window, api, controller }: Workspace
             if (res?.ok && cmEditor) {
               cmEditor.replaceSelection(res.content);
               controller.setStatus(`Inserted template ${t.name}`, 'ready');
+            } else {
+              controller.setStatus(`Could not load template ${t.name}.`, 'error');
             }
           });
         },
@@ -787,22 +850,42 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   // ---- Quick Switcher & Command Palette -------------------------------------
   function openQuickSwitcher() {
     if (!modals || !controller.getVault()) return;
+    const open = (items: Array<{ path: string; title: string; aliases?: string[] }>) => {
+      modals.openQuickSwitcher({
+        items,
+        onOpen: (path) => {
+          void controller.openNote(path);
+        },
+        onCreate: (query) => {
+          const name = query.trim();
+          if (!name) return;
+          const target = /\.(md|markdown|mdown|mkd)$/i.test(name) ? name : `${name}.md`;
+          void controller.createNote(target);
+        },
+      });
+    };
     const files = (controller.getVault()?.files ?? []) as NoteSummary[];
-    modals.openQuickSwitcher({
-      items: files.map((f) => ({
-        path: f.path,
-        title: stripExt(f.name || f.path),
-      })),
-      onOpen: (path) => {
-        void controller.openNote(path);
-      },
-      onCreate: (query) => {
-        const name = query.trim();
-        if (!name) return;
-        const target = /\.(md|markdown|mdown|mkd)$/i.test(name) ? name : `${name}.md`;
-        void controller.createNote(target);
-      },
-    });
+    const fallbackItems = files.map((f) => ({ path: f.path, title: stripExt(f.name || f.path) }));
+    if (api.quickSearch) {
+      // Seed Quick Switcher with alias-aware core index when available.
+      void api.quickSearch('', 200).then((res) => {
+        if (res?.ok && Array.isArray(res.hits) && res.hits.length > 0) {
+          const byPath = new Map(fallbackItems.map((i) => [i.path, i]));
+          for (const hit of res.hits) {
+            byPath.set(hit.relativePath, {
+              path: hit.relativePath,
+              title: hit.title || stripExt(hit.relativePath),
+              ...(hit.matchedAlias ? { aliases: [hit.matchedAlias] } : {}),
+            });
+          }
+          open([...byPath.values()]);
+        } else {
+          open(fallbackItems);
+        }
+      });
+    } else {
+      open(fallbackItems);
+    }
   }
 
   function toggleActiveBookmark() {
@@ -841,7 +924,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         if (!res?.ok || !res.hints?.present) return;
         const hints = res.hints;
         const panel = document.querySelector('[data-testid="settings-modal"]');
-        if (!panel) return;
+        if (!panel || panel.querySelector('.settings-import-hint')) return;
         const note = document.createElement('div');
         note.className = 'settings-import-hint';
         const p = document.createElement('p');
@@ -864,7 +947,12 @@ export function createWorkspace({ document, window, api, controller }: Workspace
           btn.textContent = 'Imported';
         });
         note.append(p, btn);
-        panel.append(note);
+        // Place inside the scrollable settings body ABOVE the modal footer.
+        const body = panel.querySelector('.settings-body');
+        const footer = panel.querySelector('.modal-footer');
+        if (body) body.append(note);
+        else if (footer) panel.insertBefore(note, footer);
+        else panel.append(note);
       });
     }
   }
@@ -986,9 +1074,13 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       if (watcherUnlisten) { watcherUnlisten(); watcherUnlisten = null; }
       if (api.onVaultChanged) {
         void api.onVaultChanged((payload) => {
+          if (payload.rescan) invalidateEmbedCache();
+          else for (const p of payload.paths) invalidateEmbedCache(p);
           void controller.refreshFileList();
           void refreshTags();
           if (inspector?.getActiveTab() === 'graph') void refreshGraph();
+          // Suppress false conflict/reload echoes from Pumice's own saves/renames.
+          if (Date.now() < selfWriteIgnoreUntil) return;
           const active = controller.getActiveNote();
           if (active && (payload.rescan || payload.paths.includes(active.path))) {
             void controller.checkForExternalChange();
@@ -1015,6 +1107,8 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     } else if (ev.type === 'note-saved') {
       const note = ev.detail?.note;
       if (note) {
+        markSelfWrite();
+        invalidateEmbedCache(note.path);
         if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
         void api.clearDraft?.(note.path);
         tabBar?.setDirty(note.path, false);
@@ -1031,15 +1125,51 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     } else if (ev.type === 'note-renamed') {
       const { from, to } = ev.detail ?? {};
       if (from && to) {
+        markSelfWrite(2500);
+        invalidateEmbedCache(from);
+        invalidateEmbedCache(to);
         tabBar?.renamePath(from, to);
         updateBreadcrumbs(controller.getActiveNote()?.path ?? null);
         cmEditor?.setNotePath(controller.getActiveNote()?.path ?? null);
         void refreshTags();
         void refreshGraph();
       }
+    } else if (ev.type === 'folder-renamed') {
+      const { from, to } = ev.detail ?? {};
+      if (from && to) {
+        markSelfWrite(2500);
+        invalidateEmbedCache();
+        const activeTabs = tabBar?.getState().tabs ?? [];
+        for (const tab of activeTabs) {
+          if (tab.path.startsWith(`${from}/`)) {
+            tabBar?.renamePath(tab.path, `${to}${tab.path.slice(from.length)}`);
+          }
+        }
+        updateBreadcrumbs(controller.getActiveNote()?.path ?? null);
+        cmEditor?.setNotePath(controller.getActiveNote()?.path ?? null);
+        void refreshTags();
+        void refreshGraph();
+      }
+    } else if (ev.type === 'folder-deleted') {
+      const { path } = ev.detail ?? {};
+      if (path) {
+        markSelfWrite(2000);
+        invalidateEmbedCache();
+        const activeTabs = tabBar?.getState().tabs ?? [];
+        for (const tab of activeTabs) {
+          if (tab.path.startsWith(`${path}/`)) tabBar?.closeTab(tab.path);
+        }
+        syncEditorVisibility();
+        void refreshTags();
+        void refreshGraph();
+      }
     } else if (ev.type === 'note-deleted') {
       const { path } = ev.detail ?? {};
-      if (path) tabBar?.closeTab(path);
+      if (path) {
+        markSelfWrite(2000);
+        invalidateEmbedCache(path);
+        tabBar?.closeTab(path);
+      }
       syncEditorVisibility();
       void refreshTags();
       void refreshGraph();
@@ -1057,6 +1187,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     destroy() {
       unsubscribe();
       if (draftTimer) clearTimeout(draftTimer);
+      if (settingsWriteTimer) clearTimeout(settingsWriteTimer);
       if (watcherUnlisten) watcherUnlisten();
       document.removeEventListener('keydown', handleGlobalKeydown);
       document.removeEventListener(TASK_TOGGLE_EVENT, handleTaskToggleEvent);

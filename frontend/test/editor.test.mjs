@@ -296,3 +296,22 @@ test('editor-theme consumes Pumice semantic CSS variables and avoids Obsidian pu
   assert.doesNotMatch(themeSrc, /obsidian/i);
   assert.doesNotMatch(themeSrc, /#[0-9a-f]{3,8}\b/i, 'no hardcoded hex colors in theme');
 });
+
+test('setDocument resets undo history across note switches unless preserveHistory is set', async () => {
+  const { undo } = await import('@codemirror/commands');
+  await withEditorDom((_doc, mount) => {
+    const editor = new PumiceEditor();
+    editor.mount(mount, { initialDoc: 'Note A original' });
+
+    // Switch to Note B: undo must NOT revert Note B back to Note A.
+    editor.setDocument('Note B content');
+    undo(editor.getView());
+    assert.equal(editor.getText(), 'Note B content');
+
+    // Editing inside Note B with preserveHistory keeps undo working.
+    editor.setDocument('Note B edited', undefined, { preserveHistory: true, preserveSelection: true });
+    undo(editor.getView());
+    assert.equal(editor.getText(), 'Note B content');
+    editor.destroy();
+  });
+});

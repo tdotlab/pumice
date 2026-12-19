@@ -198,11 +198,11 @@ export function stepSimulation(layout: GraphLayout, alpha = 1, centerId?: string
   const byId = new Map<string, SimNode>();
   for (const n of nodes) byId.set(n.id, n);
 
-  const repulsion = 1400 * alpha;
-  const springLen = 78;
-  const springK = 0.045 * alpha;
-  const gravity = 0.022 * alpha;
-  const damping = 0.82;
+  const repulsion = 3600 * alpha;
+  const springLen = 115;
+  const springK = 0.032 * alpha;
+  const gravity = 0.014 * alpha;
+  const damping = 0.80;
 
   // Pairwise Coulomb repulsion (fast O(n^2) up to moderate vaults; bounded distance).
   for (let i = 0; i < count; i++) {
@@ -217,7 +217,7 @@ export function stepSimulation(layout: GraphLayout, alpha = 1, centerId?: string
         dy = 0.5;
         distSq = 0.5;
       }
-      if (distSq > 260 * 260) continue;
+      if (distSq > 420 * 420) continue;
       const dist = Math.sqrt(distSq);
       const force = repulsion / distSq;
       const fx = (dx / dist) * force;
@@ -318,6 +318,7 @@ export function createGraphController(options: GraphControllerOptions) {
   const showControls = options.showControls !== false;
 
   let rawData: GraphData = options.data ?? { nodes: [], edges: [] };
+  let shouldFitView = true;
   let activeId: string | null = options.activeNodeId ?? null;
   let filters: GraphFilters = {
     search: '',
@@ -403,9 +404,7 @@ export function createGraphController(options: GraphControllerOptions) {
     resetBtn.className = 'graph-reset-btn';
     resetBtn.textContent = 'Center';
     resetBtn.addEventListener('click', () => {
-      panX = 0;
-      panY = 0;
-      zoom = 1;
+      shouldFitView = true;
       draw();
     });
     toggleRow.append(resetBtn);
@@ -480,6 +479,24 @@ export function createGraphController(options: GraphControllerOptions) {
     const height = canvas.height / dpr;
     const pal = readPalette(doc);
 
+    // Auto-fit zoom on initial draw or reset so all nodes sit comfortably inside view.
+    if (shouldFitView && layout.nodes.length > 0 && width > 0 && height > 0) {
+      shouldFitView = false;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of layout.nodes) {
+        minX = Math.min(minX, n.x - n.radius - 16);
+        maxX = Math.max(maxX, n.x + n.radius + 16);
+        minY = Math.min(minY, n.y - n.radius - 16);
+        maxY = Math.max(maxY, n.y + n.radius + 16);
+      }
+      const spanX = Math.max(80, maxX - minX);
+      const spanY = Math.max(80, maxY - minY);
+      const pad = 0.84;
+      zoom = Math.max(0.35, Math.min(1.8, Math.min((width * pad) / spanX, (height * pad) / spanY)));
+      panX = -((minX + maxX) / 2) * zoom;
+      panY = -((minY + maxY) / 2) * zoom;
+    }
+
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
@@ -534,17 +551,22 @@ export function createGraphController(options: GraphControllerOptions) {
     const fontSize = Math.max(9.5, 11 / Math.sqrt(zoom));
     ctx.font = `500 ${fontSize}px ui-sans-serif, system-ui, sans-serif`;
 
+    // Always draw hovered/active/neighbor labels; for dense global graphs,
+    // show only high-degree hubs unless zoomed in, avoiding label soup.
+    const hubThreshold = layout.nodes.length > 20 ? 3 : 0;
     for (const n of layout.nodes) {
       const showLabel =
         n.id === focusId ||
         n.id === hoveredId ||
         n.id === activeId ||
-        zoom >= 0.9 ||
-        layout.nodes.length <= 24 ||
-        Boolean(focusSet?.has(n.id));
+        Boolean(focusSet?.has(n.id)) ||
+        mode === 'local' ||
+        layout.nodes.length <= 16 ||
+        zoom >= 1.35 ||
+        (zoom >= 0.65 && n.degree >= hubThreshold);
       if (!showLabel) continue;
       const dimmed = focusSet && !focusSet.has(n.id);
-      ctx.globalAlpha = dimmed ? 0.2 : n.id === activeId || n.id === hoveredId ? 1 : 0.84;
+      ctx.globalAlpha = dimmed ? 0.2 : n.id === activeId || n.id === hoveredId ? 1 : 0.86;
       ctx.fillStyle = n.id === activeId || n.id === hoveredId ? pal.label : pal.labelMuted;
       ctx.fillText(n.label, n.x, n.y + n.radius + 4);
     }
@@ -566,6 +588,7 @@ export function createGraphController(options: GraphControllerOptions) {
       for (let i = 0; i < 100; i++) {
         stepSimulation(layout, Math.max(0.1, 1 - i / 100), activeId);
       }
+      shouldFitView = true;
       draw();
       return;
     }
@@ -578,6 +601,8 @@ export function createGraphController(options: GraphControllerOptions) {
         rafId = win.requestAnimationFrame(tick);
       } else {
         rafId = null;
+        shouldFitView = true;
+        draw();
       }
     };
     rafId = win.requestAnimationFrame(tick);
