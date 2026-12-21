@@ -59,7 +59,8 @@ pub use error::VaultError;
 pub use frontmatter::{normalize_tag, parse_frontmatter, Frontmatter, FrontmatterProperty};
 pub use graph::{GraphEdge, GraphNode, GraphPayload};
 pub use links::{
-    normalize_link_target, parse_links, Backlink, Link, LinkKind, RenameWithLinksResult,
+    normalize_link_target, parse_links, Backlink, FolderRenameWithLinksResult, Link, LinkKind,
+    RenameWithLinksResult,
 };
 pub use markdown_index::{
     collect_note_tags, extract_inline_tags, parse_outline, slugify_heading, OutlineHeading,

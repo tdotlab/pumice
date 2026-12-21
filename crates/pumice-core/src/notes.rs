@@ -278,9 +278,10 @@ mod pinned {
 
                 // Commit atomically against the pinned parent.
                 let replacing = expected_ident.is_some();
+                let mut exchanged = false;
                 if replacing {
                     match dir.rename(&temp_name, &dir, &name, libc::RENAME_EXCHANGE) {
-                        Ok(()) => {}
+                        Ok(()) => exchanged = true,
                         Err(e) if safeio::unsupported(&e) => {
                             // No RENAME_EXCHANGE: verify then rename. The pair
                             // is not one syscall; the small remaining window is
@@ -339,7 +340,9 @@ mod pinned {
                     }
                 }
 
-                if let Some(expected_ident) = expected_ident {
+                // Only an exchange leaves the displaced file at the temp name;
+                // the plain-rename fallback already consumed it.
+                if let Some(expected_ident) = expected_ident.filter(|_| exchanged) {
                     // The inode we displaced now sits at the temp name. If it is
                     // not the version we hashed, another writer won the race:
                     // put its file back and report CONFLICT.
@@ -900,6 +903,16 @@ impl Vault {
                 .map_err(|e| ioe(e, Some(&api)))?;
         }
         temp.as_file().sync_all().map_err(|e| ioe(e, Some(&api)))?;
+        // Staging and syncing is the slow part, so look once more right before
+        // the replace: a save by another program in the meantime must win.
+        let current = match self.existing(&target, &api) {
+            Ok((bytes, _)) => Some(hash(&bytes)),
+            Err(e) if e.code == "ENOENT" => None,
+            Err(e) => return Err(e),
+        };
+        if current != actual_version {
+            return Err(lost_race_error(&api, current, None));
+        }
         persist_with_retry(temp, &target).map_err(|e| ioe(e.error, Some(&api)))?;
         fsync_dir(parent);
         self.write_result(&target, api, content.as_bytes())
@@ -1005,5 +1018,38 @@ impl Vault {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod no_exchange_tests {
+    use crate::{Vault, WriteOptions};
+
+    /// Network mounts and some FUSE filesystems refuse `RENAME_EXCHANGE`. The
+    /// save used to replace the file and then report `ENOENT`.
+    #[test]
+    fn save_succeeds_where_the_filesystem_cannot_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "old\n").unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let version = vault.read("a.md").unwrap().version;
+
+        crate::safeio::REFUSE_EXCHANGE.with(|flag| flag.set(true));
+        let options = WriteOptions {
+            expected_version: Some(version.clone()),
+            ..Default::default()
+        };
+        let saved = vault.write("a.md", "new\n", options);
+        let stale = WriteOptions {
+            expected_version: Some(version),
+            ..Default::default()
+        };
+        let conflict = vault.write("a.md", "stale\n", stale);
+        crate::safeio::REFUSE_EXCHANGE.with(|flag| flag.set(false));
+
+        assert_eq!(saved.unwrap().version, vault.read("a.md").unwrap().version);
+        assert_eq!(conflict.unwrap_err().code, "CONFLICT");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "new\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

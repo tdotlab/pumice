@@ -53,7 +53,7 @@ const SANITIZE_CONFIG = {
   FORBID_TAGS: [
     'style', 'form', 'input', 'button', 'select', 'option', 'textarea',
     'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
-    'svg', 'math', 'template', 'link', 'meta', 'base', 'noscript',
+    'svg', 'math', 'dialog', 'template', 'link', 'meta', 'base', 'noscript',
   ],
   FORBID_ATTR: ['style', 'srcset', 'formaction', 'action', 'ping', 'background'],
   ALLOW_DATA_ATTR: true,
@@ -409,9 +409,10 @@ function extractFootnoteDefinitions(markdown: string): {
 interface TaskLineEntry {
   line: number;
   checked: boolean;
+  text: string;
 }
 
-const TASK_LINE_RE = /^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s|$)/;
+const TASK_LINE_RE = /^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s+|$)(.*)$/;
 
 /**
  * Strip a leading YAML frontmatter block (`---` ... `---` or `...`) so Reading
@@ -459,10 +460,27 @@ function indexTaskLines(markdown: string, lineOffset = 0): TaskLineEntry[] {
       entries.push({
         line: lineOffset + i + 1,
         checked: match[1].toLowerCase() === 'x',
+        text: match[2].trim(),
       });
     }
   }
   return entries;
+}
+
+/**
+ * Source line of a rendered task item. The line scan also finds lines that
+ * only look like tasks (indented code, footnotes), so skip ahead to the entry
+ * with the same text. Without a match the checkbox stays read-only, because a
+ * wrong line would change another task.
+ */
+function takeTaskLine(queue: TaskLineEntry[], item: any): number | null {
+  const first = String(item.text ?? '').split('\n')[0].replace(/^\[[ xX]\]\s*/, '').trim();
+  const index = queue.findIndex(
+    (entry) => entry.checked === Boolean(item.checked) && entry.text === first,
+  );
+  if (index === -1) return null;
+  const [entry] = queue.splice(0, index + 1).slice(-1);
+  return entry.line;
 }
 
 interface RenderContext {
@@ -773,9 +791,11 @@ function buildMarkedInstance(ctx: RenderContext): Marked {
       },
       listitem(item: any) {
         if (item.task) {
-          const entry = ctx.taskQueue.shift();
+          const line = takeTaskLine(ctx.taskQueue, item);
           const checked = Boolean(item.checked);
-          const lineAttr = entry ? ` data-task-line="${entry.line}"` : '';
+          // Line numbers inside an embed belong to the embedded note, and a
+          // toggle writes to the open one, so embedded tasks are read-only.
+          const lineAttr = line !== null && ctx.depth === 0 ? ` data-task-line="${line}"` : '';
           const body = (this as any).parser.parse(item.tokens);
           const checkbox =
             `<span class="task-checkbox${checked ? ' is-checked' : ''}" role="checkbox"` +

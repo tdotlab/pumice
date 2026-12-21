@@ -35,7 +35,7 @@ See [src-tauri/README.md](src-tauri/README.md) for the full 33-command IPC refer
 
 ## Safety & platform notes
 
-- Checked saves compare the file's SHA-256 version before writing. On Linux, `safeio` pins parent directories and uses `renameat2(RENAME_EXCHANGE)` compare-and-swap (with rollback on concurrent change). On Windows/macOS, a portable temp-file + bounded retry path is used with explicit conflict detection.
+- Checked saves compare the file's SHA-256 version before writing. On Linux, `safeio` pins parent directories and uses `renameat2(RENAME_EXCHANGE)` compare-and-swap (with rollback on concurrent change). On Windows/macOS, a portable temp-file + bounded retry path is used; it checks the version again right before the replace, which narrows but cannot fully close the window for another program's write.
 - On Windows, NTFS reserved characters (`< > : " / \ | ? *`), control characters, trailing spaces/dots, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`) are rejected with `INVALID_PATH` on create/rename; case-only renames (`foo.md` -> `Foo.md`) use a two-step temporary rename; NTFS symlinks and directory junctions are refused.
 - Non-UTF-8 notes are refused rather than silently rewritten. Uniform LF/CRLF line endings are preserved; mixed-ending notes offer a **Save as copy** action rather than stranding drafts.
 - Deletions move notes and folders to the OS Trash / Recycle Bin by default.

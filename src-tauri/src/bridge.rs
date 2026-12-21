@@ -52,7 +52,9 @@ pub fn vault_close(session: State<'_, Session>, watcher: State<'_, WatcherState>
     session.close()
 }
 
-#[tauri::command]
+// `command(async)` marks the commands that read the whole vault: they run off
+// the GUI thread, so a large vault does not freeze the window.
+#[tauri::command(async)]
 pub fn vault_list(session: State<'_, Session>) -> Value {
     session.list()
 }
@@ -136,7 +138,7 @@ pub fn vault_delete_folder(session: State<'_, Session>, path: String, recursive:
 
 // Search query is a Value so a malformed payload becomes a structured
 // INVALID_OPTIONS envelope instead of an IPC deserialization failure.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vault_search(session: State<'_, Session>, query: Value) -> Value {
     session.search(query)
 }
@@ -146,7 +148,7 @@ pub fn vault_links(session: State<'_, Session>, path: String) -> Value {
     session.links(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vault_backlinks(session: State<'_, Session>, path: String) -> Value {
     session.backlinks(&path)
 }
@@ -156,7 +158,7 @@ pub fn vault_frontmatter(session: State<'_, Session>, path: String) -> Value {
     session.frontmatter(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vault_list_tags(session: State<'_, Session>) -> Value {
     session.list_tags()
 }
@@ -166,7 +168,7 @@ pub fn vault_note_outline(session: State<'_, Session>, path: String) -> Value {
     session.note_outline(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vault_quick_search(
     session: State<'_, Session>,
     query: String,
@@ -175,7 +177,7 @@ pub fn vault_quick_search(
     session.quick_search(&query, max_results)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vault_graph(
     session: State<'_, Session>,
     center: Option<String>,

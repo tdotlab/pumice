@@ -70,7 +70,7 @@ const MARKDOWN_EXTENSIONS = ['.markdown', '.mdown', '.mkd', '.md'];
 
 /**
  * Link targets and file paths are compared without their Markdown extension,
- * matching the core's normalization (exact path, no aliases, no shortest-path).
+ * matching the core's normalization.
  */
 function stripMarkdownExtension(value) {
   const text = typeof value === 'string' ? value : '';
@@ -248,6 +248,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     pathSubmit: requireElement(document, 'note-path-submit'),
     pathCancel: requireElement(document, 'note-path-cancel'),
     dirtyBadge: requireElement(document, 'note-dirty'),
+    statusText: requireElement(document, 'status-text'),
     banner: requireElement(document, 'editor-banner'),
     bannerText: requireElement(document, 'editor-banner-text'),
     bannerReload: requireElement(document, 'banner-reload-button'),
@@ -304,6 +305,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
   let contextSequence = 0;
   let searchTimer = null;
   let updateLinksEnabled = false;
+  let linkIndex: { files: any[]; byStem: Map<string, string>; byName: Map<string, string[]> } | null = null;
   let externalListeners: Array<(event: { type: string; detail?: any }) => void> = [];
   let previewRenderedHook: ((container: HTMLElement, notePath: string | null) => void) | null = null;
   let previewResolverHook: { isResolved?: (target: string) => boolean; resolveEmbed?: (target: string, depth: number) => string | null | undefined } = {};
@@ -378,7 +380,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const noNote = destroyed || !state.note;
     for (const button of Object.values(elements.modeButtons)) button.disabled = noNote;
     const noVault = destroyed || !state.vault;
-    elements.searchForm.hidden = noVault;
+    // Opening a vault shows the form; from then on the sidebar decides.
+    if (noVault) elements.searchForm.hidden = true;
     elements.searchInput.disabled = noVault;
     elements.searchButton.disabled = noVault;
     elements.searchCase.disabled = noVault;
@@ -581,6 +584,39 @@ export function createVaultController({ document, api, view, confirm = () => fal
     return `${base} [${code}]`;
   }
 
+  /** What a rename or move did to links elsewhere, for the status bar. */
+  function linkRefactorNote(result) {
+    const updated = Number(result.updatedLinks) || 0;
+    const failed = Array.isArray(result.failedNotes) ? result.failedNotes : [];
+    let note = updated > 0 ? ` · updated ${updated} link${updated === 1 ? '' : 's'}` : '';
+    if (failed.length > 0) {
+      note += ` · links not updated in ${failed.map((path) => displayPath(path)).join(', ')}`;
+    }
+    return { note, failed: failed.length > 0 };
+  }
+
+  /**
+   * A rename can rewrite links inside the open note on disk. Take that version
+   * when there is nothing to lose; otherwise say where the change came from.
+   */
+  async function takeOwnLinkUpdate(result) {
+    const updated = Array.isArray(result.updatedNotes) ? result.updatedNotes : [];
+    if (!state.note || !updated.includes(state.note.path)) return;
+    const status = elements.statusText;
+    const [message, level] = [status.textContent, status.dataset.state];
+    if (!state.dirty) {
+      await reload({ quiet: true });
+    } else {
+      state.externalChange = true;
+      showBanner(
+        `Pumice updated links inside “${displayPath(state.note.path)}” on disk while it had unsaved edits here. ` +
+          'Overwrite keeps your edits with the old links; Reload takes the updated file and drops the edits.',
+        { reload: true, overwrite: true, saveCopy: Boolean(externalSaveCopyHook) },
+      );
+    }
+    setStatus(message, level);
+  }
+
   /** Client-side shape check. The core stays the authority on the filesystem. */
   function pathProblem(rawPath, { folder = false } = {}) {
     const value = typeof rawPath === 'string' ? rawPath : '';
@@ -774,12 +810,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     let changedOnDisk = false;
     if (state.note && state.note.path === from) {
       const renamedVersion = typeof renamed.version === 'string' ? renamed.version : null;
-      changedOnDisk = renamedVersion !== null && renamedVersion !== state.note.version;
+      // A new version can also be this rename updating the note's own links.
+      const ownUpdate = Array.isArray(result.updatedNotes) && result.updatedNotes.includes(renamedPath);
+      changedOnDisk = !ownUpdate && renamedVersion !== null && renamedVersion !== state.note.version;
       state.note = {
         ...state.note,
         path: renamedPath,
         name: renamed.name ?? state.note.name,
-        version: changedOnDisk ? state.note.version : renamedVersion ?? state.note.version,
+        version: changedOnDisk || ownUpdate ? state.note.version : renamedVersion ?? state.note.version,
         size: renamed.size ?? state.note.size,
         mtimeMs: renamed.mtimeMs ?? state.note.mtimeMs,
       };
@@ -803,15 +841,14 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const dirtyNote = state.note && state.note.path === renamedPath && state.dirty
       ? ' — unsaved edits are still unsaved'
       : '';
-    const linksNote = Number(result.updatedLinks) > 0
-      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
-      : '';
+    const links = linkRefactorNote(result);
     setStatus(
-      `Renamed ${displayPath(from)} to ${displayPath(renamedPath)}${linksNote}` +
+      `Renamed ${displayPath(from)} to ${displayPath(renamedPath)}${links.note}` +
         `${dirtyNote}${changedOnDisk ? ' — the file changed on disk during the rename' : ''}${refreshNote}`,
-      refreshed.ok && !changedOnDisk ? 'ready' : 'warning',
+      refreshed.ok && !changedOnDisk && !links.failed ? 'ready' : 'warning',
     );
     emitExternal('note-renamed', { from, to: renamedPath, updatedLinks: result.updatedLinks ?? 0 });
+    await takeOwnLinkUpdate(result);
     return result;
   }
 
@@ -858,14 +895,13 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const dirtyNote = state.note && state.note.path === movedPath && state.dirty
       ? ' — unsaved edits are still unsaved'
       : '';
-    const linksNote = Number(result.updatedLinks) > 0
-      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
-      : '';
+    const links = linkRefactorNote(result);
     setStatus(
-      `Moved ${displayPath(from)} to ${displayPath(movedPath)}${linksNote}${dirtyNote}${refreshNote}`,
-      refreshed.ok ? 'ready' : 'warning',
+      `Moved ${displayPath(from)} to ${displayPath(movedPath)}${links.note}${dirtyNote}${refreshNote}`,
+      refreshed.ok && !links.failed ? 'ready' : 'warning',
     );
     emitExternal('note-renamed', { from, to: movedPath, updatedLinks: result.updatedLinks ?? 0 });
+    await takeOwnLinkUpdate(result);
     return result;
   }
 
@@ -885,7 +921,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const isOpen = Boolean(state.note && state.note.path === notePath);
     const unsaved = isOpen && state.dirty ? ' The unsaved changes in the editor will be lost.' : '';
     const accepted = await confirmAction(
-      `Delete “${displayPath(notePath)}” from the vault? This cannot be undone.${unsaved}`,
+      `Move “${displayPath(notePath)}” to the system Trash?${unsaved}`,
       { title: 'Delete note?', acceptLabel: 'Delete note' },
     );
     if (!accepted) {
@@ -969,14 +1005,13 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
     const refreshed = await refreshFileList();
     const refreshNote = refreshed.ok ? '' : ' · file list could not be refreshed';
-    const linksNote = Number(result.updatedLinks) > 0
-      ? ` · updated ${result.updatedLinks} link${result.updatedLinks === 1 ? '' : 's'}`
-      : '';
+    const links = linkRefactorNote(result);
     setStatus(
-      `Renamed folder ${displayPath(from)} to ${displayPath(folderPath)}${linksNote}${refreshNote}`,
-      refreshed.ok ? 'ready' : 'warning',
+      `Renamed folder ${displayPath(from)} to ${displayPath(folderPath)}${links.note}${refreshNote}`,
+      refreshed.ok && !links.failed ? 'ready' : 'warning',
     );
     emitExternal('folder-renamed', { from, to: folderPath, updatedLinks: result.updatedLinks ?? 0 });
+    await takeOwnLinkUpdate(result);
     return result;
   }
 
@@ -1006,8 +1041,8 @@ export function createVaultController({ document, api, view, confirm = () => fal
     const unsaved = openInside && state.dirty ? ' The open note has unsaved changes that will be lost.' : '';
     const noun = notes.length === 1 ? 'note' : 'notes';
     const message = recursive
-      ? `Delete “${displayPath(folderPath)}” and everything inside it? ${notes.length} ${noun} will be ` +
-        `removed and this cannot be undone.${unsaved}`
+      ? `Move “${displayPath(folderPath)}” and everything inside it to the system Trash? That includes ` +
+        `${notes.length} ${noun} and any other files.${unsaved}`
       : `Delete the empty folder “${displayPath(folderPath)}”? Pumice refuses if anything is still inside.${unsaved}`;
     const accepted = await confirmAction(message, {
       title: recursive ? 'Delete folder and contents?' : 'Delete folder?',
@@ -1343,27 +1378,60 @@ export function createVaultController({ document, api, view, confirm = () => fal
 
   // ---- links and backlinks --------------------------------------------------
 
+  /** Lookup tables for link targets, rebuilt whenever the listing changes. */
+  function noteIndex() {
+    const files = state.vault && Array.isArray(state.vault.files) ? state.vault.files : [];
+    if (linkIndex?.files === files) return linkIndex;
+    const byStem = new Map<string, string>();
+    const byName = new Map<string, string[]>();
+    for (const file of files) {
+      if (!file || typeof file.path !== 'string') continue;
+      const stem = stripMarkdownExtension(file.path).toLowerCase();
+      if (!byStem.has(stem)) byStem.set(stem, file.path);
+      const name = stem.slice(stem.lastIndexOf('/') + 1);
+      byName.set(name, [...(byName.get(name) ?? []), file.path]);
+    }
+    linkIndex = { files, byStem, byName };
+    return linkIndex;
+  }
+
   /**
-   * Exact-path resolution only: a link target is the vault path without its
-   * Markdown extension. Aliases, bare filenames from other folders and
-   * shortest-path matching are deliberately not resolved.
+   * Resolve a link the way the core does for backlinks and renames: a path
+   * from the vault root, then from the open note's folder, then the note with
+   * that name (nearest first). Aliases are resolved by the core only.
    */
   function resolveLinkTarget(target) {
     const raw = typeof target === 'string' ? target.trim() : '';
     if (raw === '') return null;
-    const withoutFragment = raw.split('#')[0].trim();
-    const cleaned = withoutFragment.replace(/^\.\//, '');
+    const cleaned = raw.split('#')[0].trim().replace(/^(?:\.\/)+/, '');
     if (cleaned === '') return null;
-    if (cleaned.startsWith('/') || cleaned.split('/').includes('..')) return null;
-    const files = state.vault && Array.isArray(state.vault.files) ? state.vault.files : [];
-    const exact = files.find((file) => file && typeof file.path === 'string' && file.path === cleaned);
-    if (exact) return exact.path;
-    const wanted = stripMarkdownExtension(cleaned);
+    let decoded = cleaned;
+    try { decoded = decodeURIComponent(cleaned); } catch { /* a literal % in a name */ }
+    return resolveLinkPath(cleaned) ?? (decoded === cleaned ? null : resolveLinkPath(decoded));
+  }
+
+  function resolveLinkPath(path) {
+    if (path.startsWith('/') || path.split('/').includes('..')) return null;
+    const { files, byStem, byName } = noteIndex();
+    if (files.some((file) => file?.path === path)) return path;
+    const wanted = stripMarkdownExtension(path).toLowerCase();
     if (wanted === '') return null;
-    const match = files.find(
-      (file) => file && typeof file.path === 'string' && stripMarkdownExtension(file.path) === wanted,
-    );
-    return match ? match.path : null;
+    const source = state.note ? state.note.path.toLowerCase() : '';
+    const folder = source.slice(0, source.lastIndexOf('/') + 1);
+    const exact = byStem.get(wanted) ?? byStem.get(`${folder}${wanted}`);
+    if (exact) return exact;
+    const candidates = (byName.get(wanted.slice(wanted.lastIndexOf('/') + 1)) ?? [])
+      .filter((candidate) => stripMarkdownExtension(candidate).toLowerCase().endsWith(`/${wanted}`));
+    const rank = (candidate) => [
+      folder !== '' && candidate.toLowerCase().startsWith(folder) ? 0 : 1,
+      candidate.split('/').length,
+      candidate.length,
+    ];
+    candidates.sort((left, right) => {
+      const [a, b] = [rank(left), rank(right)];
+      return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || (left < right ? -1 : 1);
+    });
+    return candidates[0] ?? null;
   }
 
   async function followLink(target, line) {
@@ -1634,6 +1702,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
       ? ` · ${warnings.length} unreadable ${warnings.length === 1 ? 'folder' : 'folders'} skipped`
       : '';
     setStatus(`Opened ${displayName(result.vault.name)} · ${count} ${noun}${warningSuffix}`, warnings.length > 0 ? 'warning' : 'ready');
+    elements.searchForm.hidden = false;
     emitExternal('vault-opened', { vault: result.vault });
     return result;
   }
@@ -1694,6 +1763,15 @@ export function createVaultController({ document, api, view, confirm = () => fal
       return { ok: false, canceled: true };
     }
     return loadNoteFromDisk(notePath);
+  }
+
+  /** Empty the editor. The caller has already settled any unsaved edits. */
+  function closeNote() {
+    if (destroyed || !state.note) return;
+    readSequence += 1;
+    resetEditor();
+    setStatus('Ready');
+    emitExternal('note-closed');
   }
 
   async function save({ force = false } = {}) {
@@ -2217,6 +2295,7 @@ export function createVaultController({ document, api, view, confirm = () => fal
   return {
     checkForExternalChange,
     closeFileMenu,
+    closeNote,
     closePathDialog,
     createFolder,
     createNote,

@@ -12,7 +12,7 @@ use crate::frontmatter::parse_frontmatter;
 use crate::model::{FolderEntry, ListOptions, WriteOptions, WriteResult};
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// The syntax a link was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +60,20 @@ pub struct RenameWithLinksResult {
     pub note: WriteResult,
     pub updated_notes: Vec<String>,
     pub updated_links: usize,
+    /// Notes whose links should have been updated but could not be read or
+    /// saved. The rename itself has already happened when this is not empty.
+    pub failed_notes: Vec<String>,
+}
+
+/// Result of renaming a folder with optional link refactoring.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRenameWithLinksResult {
+    pub folder: FolderEntry,
+    pub updated_notes: Vec<String>,
+    pub updated_links: usize,
+    /// See [`RenameWithLinksResult::failed_notes`].
+    pub failed_notes: Vec<String>,
 }
 
 /// Lightweight vault-wide lookup index for resolving shortest-path, relative,
@@ -101,24 +115,51 @@ impl NoteIndex {
         Ok(idx)
     }
 
+    /// The index as it will be once `old_to_new` has been applied. Contents do
+    /// not change in a rename, so aliases carry over and nothing is re-read.
+    fn renamed(&self, old_to_new: &BTreeMap<String, String>) -> Self {
+        let renamed = |path: &String| old_to_new.get(path).unwrap_or(path).clone();
+        let mut idx = Self {
+            paths: self.paths.iter().map(renamed).collect(),
+            ..Self::default()
+        };
+        idx.paths.sort();
+        for path in &idx.paths {
+            let key = strip_markdown_extension(path).to_ascii_lowercase();
+            let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+            idx.by_exact.insert(key, path.clone());
+            idx.by_basename.entry(base).or_default().push(path.clone());
+        }
+        for (alias, paths) in &self.by_alias {
+            idx.by_alias
+                .insert(alias.clone(), paths.iter().map(renamed).collect());
+        }
+        idx
+    }
+
+    /// Resolves a target that is an actual path (case-insensitive): relative to
+    /// the vault root first, then to the source note's folder.
+    fn resolve_path(&self, source_path: &str, raw_target: &str) -> Option<String> {
+        let key = normalize_link_target(raw_target)?
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if let Some(hit) = self.by_exact.get(&key) {
+            return Some(hit.clone());
+        }
+        let (parent, _) = source_path.rsplit_once('/')?;
+        let relative = format!("{}/{key}", parent.to_ascii_lowercase());
+        self.by_exact.get(&relative).cloned()
+    }
+
     /// Resolves a normalized link target written inside `source_path` to a
     /// vault-relative `.md` path when a unique/best match exists.
     pub(crate) fn resolve(&self, source_path: &str, raw_target: &str) -> Option<String> {
+        // 1. and 2. A real path, from the vault root or the note's folder.
+        if let Some(hit) = self.resolve_path(source_path, raw_target) {
+            return Some(hit);
+        }
         let normalized = normalize_link_target(raw_target)?.replace('\\', "/");
         let target_lower = normalized.to_ascii_lowercase();
-
-        // 1. Exact vault-relative match (case-insensitive).
-        if let Some(hit) = self.by_exact.get(&target_lower) {
-            return Some(hit.clone());
-        }
-
-        // 2. Relative to source note's parent folder.
-        if let Some((parent, _)) = source_path.rsplit_once('/') {
-            let rel_key = format!("{parent}/{normalized}").to_ascii_lowercase();
-            if let Some(hit) = self.by_exact.get(&rel_key) {
-                return Some(hit.clone());
-            }
-        }
 
         // 3. Shortest-path suffix match (e.g. `[[sub/note]]` or `[[note]]`).
         let source_dir = source_path
@@ -250,10 +291,13 @@ impl Vault {
     }
 
     /// Renames/moves a note and optionally updates wikilinks, embeds, and
-    /// relative Markdown links pointing to it across the vault.
+    /// Markdown links across the vault so each still reaches the same note.
     ///
     /// Skips fenced code blocks and inline code spans, and preserves each
-    /// updated note's exact line endings (`CRLF`/`LF`).
+    /// updated note's exact line endings (`CRLF`/`LF`). Once the rename itself
+    /// has succeeded this returns `Ok`: a note whose links could not be
+    /// updated is reported in `failed_notes`, because an error would tell the
+    /// caller that the note is still at its old path.
     pub fn rename_note_with_links(
         &self,
         from: &str,
@@ -266,156 +310,181 @@ impl Vault {
                 note,
                 updated_notes: Vec::new(),
                 updated_links: 0,
+                failed_notes: Vec::new(),
             });
         }
         // Snapshot the index BEFORE renaming so shortest-path and alias links
         // that resolved to `from` are identified accurately.
         let (_, from_api) = self.resolve(from)?;
         let before_index = NoteIndex::build(self)?;
-        let note = self.rename_note(from, to)?;
+        let mut note = self.rename_note(from, to)?;
         let to_api = note.relative_path.clone();
-
-        if from_api == to_api {
-            return Ok(RenameWithLinksResult {
-                note,
-                updated_notes: Vec::new(),
-                updated_links: 0,
-            });
-        }
-
-        let after_index = NoteIndex::build(self)?;
-        let preferred_target = after_index.preferred_wiki_target(&to_api);
-        let new_stem = strip_markdown_extension(&to_api);
-        let mut updated_notes = Vec::new();
-        let mut updated_links = 0usize;
-
         let mut old_to_new = BTreeMap::new();
-        old_to_new.insert(from_api.clone(), (to_api.clone(), preferred_target));
+        if from_api != to_api {
+            old_to_new.insert(from_api, to_api.clone());
+        }
+        let refactor = self.refactor_links(&before_index, &old_to_new);
 
-        let all_notes = after_index.paths.clone();
-        for current_path in all_notes {
-            let old_source_path = if current_path == to_api {
-                &from_api
-            } else {
-                &current_path
-            };
-            let existing = match self.read(&current_path) {
-                Ok(n) => n,
-                Err(e) if e.code == "ENOENT" || e.code == "INVALID_ENCODING" => continue,
-                Err(e) => return Err(e),
-            };
-            let (rewritten, count) = rewrite_links_in_content(
-                &existing.content,
-                old_source_path,
-                &before_index,
-                &old_to_new,
-                new_stem,
-            );
-            if count > 0 && rewritten != existing.content {
-                self.write(
-                    &current_path,
-                    &rewritten,
-                    WriteOptions {
-                        expected_version: Some(existing.version),
-                        ..Default::default()
-                    },
-                )?;
-                updated_notes.push(current_path);
-                updated_links += count;
+        // Re-read metadata if the renamed note itself had links updated.
+        if refactor.updated_notes.contains(&to_api) {
+            if let Ok(updated) = self.read(&to_api) {
+                note = WriteResult {
+                    relative_path: updated.relative_path,
+                    version: updated.version,
+                    size: updated.size,
+                    mtime_ms: updated.mtime_ms,
+                };
             }
         }
-
-        // Re-read metadata if the renamed note itself had self-links updated.
-        let final_note = if updated_notes.iter().any(|p| p == &to_api) {
-            let updated = self.read(&to_api)?;
-            WriteResult {
-                relative_path: updated.relative_path,
-                version: updated.version,
-                size: updated.size,
-                mtime_ms: updated.mtime_ms,
-            }
-        } else {
-            note
-        };
-
         Ok(RenameWithLinksResult {
-            note: final_note,
-            updated_notes,
-            updated_links,
+            note,
+            updated_notes: refactor.updated_notes,
+            updated_links: refactor.updated_links,
+            failed_notes: refactor.failed_notes,
         })
     }
 
     /// Renames a folder and optionally updates links across the vault pointing
-    /// to notes inside that folder.
+    /// to notes inside that folder. Partial failures are reported the same way
+    /// as in [`Vault::rename_note_with_links`].
     pub fn rename_folder_with_links(
         &self,
         from: &str,
         to: &str,
         update_links: bool,
-    ) -> Result<(FolderEntry, Vec<String>, usize), VaultError> {
+    ) -> Result<FolderRenameWithLinksResult, VaultError> {
         if !update_links {
-            return Ok((self.rename_folder(from, to)?, Vec::new(), 0));
+            return Ok(FolderRenameWithLinksResult {
+                folder: self.rename_folder(from, to)?,
+                updated_notes: Vec::new(),
+                updated_links: 0,
+                failed_notes: Vec::new(),
+            });
         }
         let (_, from_api) = self.resolve_folder(from)?;
         let before_index = NoteIndex::build(self)?;
-        let entry = self.rename_folder(from, to)?;
-        let to_api = entry.relative_path.clone();
-        if from_api == to_api {
-            return Ok((entry, Vec::new(), 0));
-        }
+        let folder = self.rename_folder(from, to)?;
+        let to_api = &folder.relative_path;
         let prefix = format!("{from_api}/");
-        let after_index = NoteIndex::build(self)?;
         let mut old_to_new = BTreeMap::new();
-        for old_path in &before_index.paths {
-            if let Some(rest) = old_path.strip_prefix(&prefix) {
-                let new_path = format!("{to_api}/{rest}");
-                let preferred = after_index.preferred_wiki_target(&new_path);
-                old_to_new.insert(old_path.clone(), (new_path, preferred));
+        if from_api != *to_api {
+            for old_path in &before_index.paths {
+                if let Some(rest) = old_path.strip_prefix(&prefix) {
+                    old_to_new.insert(old_path.clone(), format!("{to_api}/{rest}"));
+                }
             }
         }
-        if old_to_new.is_empty() {
-            return Ok((entry, Vec::new(), 0));
-        }
-        let new_to_old: BTreeMap<String, String> = old_to_new
-            .iter()
-            .map(|(old_p, (new_p, _))| (new_p.clone(), old_p.clone()))
-            .collect();
+        let refactor = self.refactor_links(&before_index, &old_to_new);
+        Ok(FolderRenameWithLinksResult {
+            folder,
+            updated_notes: refactor.updated_notes,
+            updated_links: refactor.updated_links,
+            failed_notes: refactor.failed_notes,
+        })
+    }
 
-        let mut updated_notes = Vec::new();
-        let mut updated_links = 0usize;
-        for current_path in &after_index.paths {
-            let old_source_path = new_to_old.get(current_path).unwrap_or(current_path);
-            let existing = match self.read(current_path) {
-                Ok(n) => n,
+    /// Rewrites every link whose destination changed because of `old_to_new`.
+    /// Never fails as a whole; see [`Vault::rename_note_with_links`].
+    fn refactor_links(
+        &self,
+        before: &NoteIndex,
+        old_to_new: &BTreeMap<String, String>,
+    ) -> LinkRefactor {
+        let mut out = LinkRefactor::default();
+        if old_to_new.is_empty() {
+            return out;
+        }
+        let after = before.renamed(old_to_new);
+        let new_to_old: BTreeMap<&str, &str> = old_to_new
+            .iter()
+            .map(|(old, new)| (new.as_str(), old.as_str()))
+            .collect();
+        for path in &after.paths {
+            let existing = match self.read(path) {
+                Ok(note) => note,
                 Err(e) if e.code == "ENOENT" || e.code == "INVALID_ENCODING" => continue,
-                Err(e) => return Err(e),
+                Err(_) => {
+                    out.failed_notes.push(path.clone());
+                    continue;
+                }
             };
-            let (rewritten, count) = rewrite_links_in_content(
-                &existing.content,
-                old_source_path,
-                &before_index,
-                &old_to_new,
-                "",
+            let map = LinkMap {
+                before,
+                after: &after,
+                old_to_new,
+                old_source: new_to_old.get(path.as_str()).copied().unwrap_or(path),
+                new_source: path,
+            };
+            let (rewritten, count) = rewrite_links_in_content(&existing.content, &map);
+            if count == 0 {
+                continue;
+            }
+            let saved = self.write(
+                path,
+                &rewritten,
+                WriteOptions {
+                    expected_version: Some(existing.version),
+                    ..Default::default()
+                },
             );
-            if count > 0 && rewritten != existing.content {
-                self.write(
-                    current_path,
-                    &rewritten,
-                    WriteOptions {
-                        expected_version: Some(existing.version),
-                        ..Default::default()
-                    },
-                )?;
-                updated_notes.push(current_path.clone());
-                updated_links += count;
+            match saved {
+                Ok(_) => {
+                    out.updated_notes.push(path.clone());
+                    out.updated_links += count;
+                }
+                Err(_) => out.failed_notes.push(path.clone()),
             }
         }
-        Ok((entry, updated_notes, updated_links))
+        out
+    }
+}
+
+#[derive(Default)]
+struct LinkRefactor {
+    updated_notes: Vec<String>,
+    updated_links: usize,
+    failed_notes: Vec<String>,
+}
+
+/// Everything needed to decide where a link in one note pointed before a
+/// rename and where it points now.
+struct LinkMap<'a> {
+    before: &'a NoteIndex,
+    after: &'a NoteIndex,
+    old_to_new: &'a BTreeMap<String, String>,
+    old_source: &'a str,
+    new_source: &'a str,
+}
+
+impl LinkMap<'_> {
+    /// The path `target` must be rewritten to reach, or `None` when the link
+    /// is not resolved or still reaches the same note as it stands.
+    fn moved_destination(&self, target: &str) -> Option<String> {
+        let old_path = self.before.resolve(self.old_source, target)?;
+        let new_path = self.old_to_new.get(&old_path).unwrap_or(&old_path);
+        if self.after.resolve(self.new_source, target).as_ref() == Some(new_path) {
+            return None;
+        }
+        Some(new_path.clone())
+    }
+
+    /// Like [`Self::moved_destination`], but a Markdown link that was a real
+    /// path has to stay one: other viewers do not search the vault by name.
+    fn moved_path(&self, target: &str) -> Option<String> {
+        let Some(old_path) = self.before.resolve_path(self.old_source, target) else {
+            return self.moved_destination(target);
+        };
+        let new_path = self.old_to_new.get(&old_path).unwrap_or(&old_path);
+        if self.after.resolve_path(self.new_source, target).as_ref() == Some(new_path) {
+            return None;
+        }
+        Some(new_path.clone())
     }
 }
 
 /// Computes the byte ranges of fenced code blocks and inline code spans so
-/// parsers and link refactorers skip them cleanly.
+/// parsers and link refactorers skip them cleanly. A stray backtick does not
+/// pair with one in a later paragraph.
 fn code_ranges(content: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let bytes = content.as_bytes();
@@ -513,8 +582,50 @@ fn find_closing_backticks(bytes: &[u8], start: usize, tick_len: usize) -> Option
             }
             i = end;
         } else {
+            // Three or more backticks may be a fence this scanner does not
+            // recognize (nested in a list or quote), which can hold blank lines.
+            if bytes[i] == b'\n' && tick_len < 3 && next_line_is_blank(bytes, i + 1) {
+                return None;
+            }
             i += 1;
         }
+    }
+    None
+}
+
+fn next_line_is_blank(bytes: &[u8], start: usize) -> bool {
+    bytes[start..]
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+        .is_some_and(|b| *b == b'\n')
+}
+
+/// Finds the `]]` that closes a wikilink whose inner text begins at `start`.
+/// Links are single-line and never contain brackets, as in the preview.
+fn find_wiki_close(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let end = start + bytes[start..].iter().position(|b| matches!(b, b'[' | b']' | b'\n'))?;
+    (bytes[end] == b']' && bytes.get(end + 1) == Some(&b']')).then_some(end)
+}
+
+/// Finds the `)` that closes an inline link destination beginning at `start`,
+/// allowing balanced parentheses and a `<...>` destination on one line.
+fn find_destination_close(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut i = start;
+    if bytes.get(i) == Some(&b'<') {
+        i += bytes[i..].iter().position(|b| matches!(b, b'>' | b'\n'))?;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => return None,
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(i),
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
@@ -546,8 +657,7 @@ pub fn parse_links(content: &str) -> Vec<Link> {
             && bytes[index + 1] == b'['
             && bytes[index + 2] == b'['
         {
-            if let Some(close) = content[index + 3..].find("]]") {
-                let end = index + 3 + close;
+            if let Some(end) = find_wiki_close(content, index + 3) {
                 let inner = &content[index + 3..end];
                 if let Some(link) = parse_wiki_inner(inner, line_at(&line_starts, index), true) {
                     links.push(link);
@@ -560,8 +670,7 @@ pub fn parse_links(content: &str) -> Vec<Link> {
             && bytes[index + 1] == b'['
             && !(index > 0 && bytes[index - 1] == b'!')
         {
-            if let Some(close) = content[index + 2..].find("]]") {
-                let end = index + 2 + close;
+            if let Some(end) = find_wiki_close(content, index + 2) {
                 let inner = &content[index + 2..end];
                 if let Some(link) = parse_wiki_inner(inner, line_at(&line_starts, index), false) {
                     links.push(link);
@@ -581,13 +690,7 @@ pub fn parse_links(content: &str) -> Vec<Link> {
     links
 }
 
-fn rewrite_links_in_content(
-    content: &str,
-    old_source_path: &str,
-    before_index: &NoteIndex,
-    old_to_new: &BTreeMap<String, (String, String)>,
-    _fallback_stem: &str,
-) -> (String, usize) {
+fn rewrite_links_in_content(content: &str, map: &LinkMap) -> (String, usize) {
     let bytes = content.as_bytes();
     let total = bytes.len();
     let skipped = code_ranges(content);
@@ -596,78 +699,47 @@ fn rewrite_links_in_content(
     let mut index = 0usize;
     let mut replaced = 0usize;
 
-    let known_old: HashSet<&str> = old_to_new.keys().map(String::as_str).collect();
-
     while index < total {
-        if is_in_ranges(&skipped, index) {
+        if bytes[index] != b'[' || is_in_ranges(&skipped, index) {
             index += 1;
             continue;
         }
         // Wikilink or embed: `[[...]]` / `![[...]]`
-        let is_embed = bytes[index] == b'!'
-            && index + 2 < total
-            && bytes[index + 1] == b'['
-            && bytes[index + 2] == b'[';
-        let is_wiki = bytes[index] == b'['
-            && index + 1 < total
-            && bytes[index + 1] == b'['
-            && !(index > 0 && bytes[index - 1] == b'!');
-        if is_embed || is_wiki {
-            let inner_start = index + if is_embed { 3 } else { 2 };
-            if let Some(close) = content[inner_start..].find("]]") {
-                let inner_end = inner_start + close;
-                let inner = &content[inner_start..inner_end];
-                if let Some(new_inner) =
-                    rewrite_wiki_inner(inner, old_source_path, before_index, old_to_new, &known_old)
-                {
-                    out.push_str(&content[cursor..inner_start]);
+        if bytes.get(index + 1) == Some(&b'[') {
+            if let Some(end) = find_wiki_close(content, index + 2) {
+                if let Some(new_inner) = rewrite_wiki_inner(&content[index + 2..end], map) {
+                    out.push_str(&content[cursor..index + 2]);
                     out.push_str(&new_inner);
-                    cursor = inner_end;
+                    cursor = end;
                     replaced += 1;
                 }
-                index = inner_end + 2;
+                index = end + 2;
                 continue;
             }
         }
         // Inline Markdown link: `[text](target)`
-        if bytes[index] == b'[' && !(index > 0 && bytes[index - 1] == b'!') {
-            if let Some((consumed, replacement)) = rewrite_markdown_link_at(
-                content,
-                index,
-                old_source_path,
-                before_index,
-                old_to_new,
-                &known_old,
-            ) {
-                out.push_str(&content[cursor..index]);
-                out.push_str(&replacement);
-                cursor = index + consumed;
-                index += consumed;
+        if !(index > 0 && bytes[index - 1] == b'!') {
+            if let Some((start, end, new_dest)) = rewrite_markdown_link_at(content, index, map) {
+                out.push_str(&content[cursor..start]);
+                out.push_str(&new_dest);
+                cursor = end;
+                index = end;
                 replaced += 1;
                 continue;
             }
         }
         index += 1;
     }
-    if replaced == 0 {
-        return (content.to_string(), 0);
-    }
     out.push_str(&content[cursor..]);
     (out, replaced)
 }
 
-fn rewrite_wiki_inner(
-    inner: &str,
-    old_source_path: &str,
-    before_index: &NoteIndex,
-    old_to_new: &BTreeMap<String, (String, String)>,
-    known_old: &HashSet<&str>,
-) -> Option<String> {
+fn rewrite_wiki_inner(inner: &str, map: &LinkMap) -> Option<String> {
     let (target_part, alias_part) = match inner.split_once('|') {
         Some((t, a)) => (t, Some(a)),
         None => (inner, None),
     };
-    let (raw_target, suffix) = match target_part.find(|c| c == '#' || c == '^') {
+    let (raw_target, suffix) = match target_part.find(['#', '^']) {
         Some(pos) => (&target_part[..pos], &target_part[pos..]),
         None => (target_part, ""),
     };
@@ -675,22 +747,20 @@ fn rewrite_wiki_inner(
     if trimmed.is_empty() {
         return None;
     }
-    let resolved = before_index.resolve(old_source_path, trimmed)?;
-    if !known_old.contains(resolved.as_str()) {
-        return None;
-    }
-    let (new_path, preferred) = old_to_new.get(&resolved)?;
-    let has_md_ext = has_markdown_extension(trimmed);
-    let new_target = if has_md_ext {
-        new_path.clone()
+    let new_path = map.moved_destination(trimmed)?;
+    let new_target = if has_markdown_extension(trimmed) {
+        new_path
     } else if trimmed.contains('/') {
-        strip_markdown_extension(new_path).to_string()
+        strip_markdown_extension(&new_path).to_string()
     } else {
-        preferred.clone()
+        // A bare name only works if it now resolves to this note.
+        let bare = map.after.preferred_wiki_target(&new_path);
+        if map.after.resolve(map.new_source, &bare).as_ref() == Some(&new_path) {
+            bare
+        } else {
+            strip_markdown_extension(&new_path).to_string()
+        }
     };
-    if new_target == trimmed {
-        return None;
-    }
     let mut rebuilt = String::new();
     rebuilt.push_str(&new_target);
     rebuilt.push_str(suffix);
@@ -701,48 +771,101 @@ fn rewrite_wiki_inner(
     Some(rebuilt)
 }
 
-fn rewrite_markdown_link_at(
-    content: &str,
-    start: usize,
-    old_source_path: &str,
-    before_index: &NoteIndex,
-    old_to_new: &BTreeMap<String, (String, String)>,
-    known_old: &HashSet<&str>,
-) -> Option<(usize, String)> {
+/// Locates the destination of an inline link starting at `start` (a `[`):
+/// the byte range of the destination text, without any `<...>` or title.
+fn markdown_destination_at(content: &str, start: usize) -> Option<(usize, usize, usize)> {
     let close_text = start + 1 + content[start + 1..].find(']')?;
     if content.as_bytes().get(close_text + 1) != Some(&b'(') {
         return None;
     }
     let inner_start = close_text + 2;
-    let close_target = inner_start + content[inner_start..].find(')')?;
-    let raw_inner = &content[inner_start..close_target];
-    let raw_dest = markdown_target(raw_inner);
-    if raw_dest.is_empty() {
+    let close = find_destination_close(content, inner_start)?;
+    let inner = &content[inner_start..close];
+    let dest = markdown_target(inner);
+    if dest.is_empty() {
         return None;
     }
-    let (raw_path, suffix) = match raw_dest.find('#') {
-        Some(pos) => (&raw_dest[..pos], &raw_dest[pos..]),
-        None => (raw_dest, ""),
-    };
-    let resolved = before_index.resolve(old_source_path, raw_path)?;
-    if !known_old.contains(resolved.as_str()) {
-        return None;
+    let dest_start = inner_start + (dest.as_ptr() as usize - inner.as_ptr() as usize);
+    Some((dest_start, dest_start + dest.len(), close))
+}
+
+/// Returns the byte range to replace and the new destination text.
+fn rewrite_markdown_link_at(
+    content: &str,
+    start: usize,
+    map: &LinkMap,
+) -> Option<(usize, usize, String)> {
+    let (dest_start, dest_end, _) = markdown_destination_at(content, start)?;
+    let raw_dest = &content[dest_start..dest_end];
+    let raw_path = raw_dest.split('#').next().unwrap_or("");
+    let path = percent_decode(raw_path);
+    let new_path = map.moved_path(&path)?;
+
+    // Keep a note-relative link note-relative, so other Markdown viewers that
+    // resolve against the note's folder still follow it.
+    let old_dir = map.old_source.rsplit_once('/').map(|(dir, _)| dir);
+    let was_relative = old_dir.is_some_and(|_| {
+        map.before
+            .by_exact
+            .get(&strip_markdown_extension(path.trim_start_matches("./")).to_ascii_lowercase())
+            .is_none()
+    });
+    let relative = map
+        .new_source
+        .rsplit_once('/')
+        .filter(|_| was_relative)
+        .and_then(|(dir, _)| new_path.strip_prefix(dir)?.strip_prefix('/'))
+        .filter(|rest| map.after.resolve(map.new_source, rest).as_ref() == Some(&new_path));
+    let mut dest = relative.unwrap_or(&new_path);
+    if !has_markdown_extension(&path) {
+        dest = strip_markdown_extension(dest);
     }
-    let (new_path, _) = old_to_new.get(&resolved)?;
-    let new_dest = if has_markdown_extension(raw_path) {
-        format!("{new_path}{suffix}")
+    let bracketed = content[..dest_start].ends_with('<');
+    let mut new_dest = if bracketed {
+        dest.to_string()
     } else {
-        format!("{}{suffix}", strip_markdown_extension(new_path))
+        percent_encode_destination(dest)
     };
-    if new_dest == raw_dest {
-        return None;
+    new_dest.push_str(&raw_dest[raw_path.len()..]);
+    Some((dest_start, dest_end, new_dest))
+}
+
+/// Decodes `%XX` escapes; anything malformed is kept exactly as written.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = value
+            .get(i + 1..i + 3)
+            .filter(|hex| bytes[i] == b'%' && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
     }
-    let replaced_inner = raw_inner.replacen(raw_dest, &new_dest, 1);
-    let rebuilt = format!(
-        "{}({replaced_inner})",
-        &content[start..=close_text]
-    );
-    Some((close_target + 1 - start, rebuilt))
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
+/// Escapes only what would end or change an unbracketed link destination.
+fn percent_encode_destination(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            ' ' | '(' | ')' | '<' | '>' | '%' | '#' | '\\' => {
+                out.push_str(&format!("%{:02X}", ch as u32))
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_wiki_inner(inner: &str, line: usize, embed: bool) -> Option<Link> {
@@ -773,37 +896,19 @@ fn parse_wiki_inner(inner: &str, line: usize, embed: bool) -> Option<Link> {
 /// Attempts to parse `[text](target)` starting exactly at `start` (a `[`).
 /// Returns the number of bytes consumed and the link when successful.
 fn parse_markdown_at(content: &str, start: usize, line_starts: &[usize]) -> Option<(usize, Link)> {
-    let close_text = content[start + 1..].find(']')?;
-    let close_text = start + 1 + close_text;
-    if content.as_bytes().get(close_text + 1) != Some(&b'(') {
-        return None;
-    }
-    let inner_start = close_text + 2;
-    let close_target = content[inner_start..].find(')')?;
-    let close_target = inner_start + close_target;
-    let raw_inner = content[inner_start..close_target].trim();
-    let raw_target = markdown_target(raw_inner);
-    if raw_target.is_empty() {
-        return None;
-    }
-    let (raw_target, heading, block) = split_heading_and_block(raw_target);
-    let target = normalize_link_target(raw_target)?;
-    let text = {
-        let value = content[start + 1..close_text].trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_string())
-        }
-    };
+    let (dest_start, dest_end, close) = markdown_destination_at(content, start)?;
+    let (raw_target, heading, block) = split_heading_and_block(&content[dest_start..dest_end]);
+    let target = normalize_link_target(&percent_decode(raw_target))?;
+    let close_text = start + 1 + content[start + 1..].find(']')?;
+    let text = content[start + 1..close_text].trim();
     Some((
-        close_target + 1 - start,
+        close + 1 - start,
         Link {
             kind: LinkKind::Markdown,
             target,
             heading,
             block,
-            text,
+            text: (!text.is_empty()).then(|| text.to_string()),
             embed: false,
             line: line_at(line_starts, start),
         },
@@ -1083,6 +1188,135 @@ mod tests {
             updated,
             "Link [[new]], [[archive/new#H|Alias]], ![[new]]\r\n`[[old]]`\r\n```\r\n[[old]]\r\n```\r\n[md](archive/new.md)\r\n"
         );
+    }
+
+    fn vault_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let vault = Vault::open(dir.path()).unwrap();
+        (dir, vault)
+    }
+
+    fn read(dir: &tempfile::TempDir, path: &str) -> String {
+        std::fs::read_to_string(dir.path().join(path)).unwrap()
+    }
+
+    #[test]
+    fn markdown_links_survive_names_with_spaces_and_parentheses() {
+        let (dir, vault) = vault_with(&[
+            ("old.md", "# Old\n"),
+            (
+                "index.md",
+                "[a](old.md) [b](old.md#Part \"t\") [c](<old.md>) [d](old)\n",
+            ),
+        ]);
+        let res = vault
+            .rename_note_with_links("old.md", "New note (v2).md", true)
+            .unwrap();
+        assert_eq!(res.updated_links, 4);
+        assert_eq!(
+            read(&dir, "index.md"),
+            "[a](New%20note%20%28v2%29.md) [b](New%20note%20%28v2%29.md#Part \"t\") \
+             [c](<New note (v2).md>) [d](New%20note%20%28v2%29)\n"
+        );
+        // The escaped links still count, and can be renamed again.
+        assert_eq!(vault.backlinks("New note (v2).md").unwrap().len(), 4);
+        vault
+            .rename_note_with_links("New note (v2).md", "plain.md", true)
+            .unwrap();
+        assert_eq!(
+            read(&dir, "index.md"),
+            "[a](plain.md) [b](plain.md#Part \"t\") [c](<plain.md>) [d](plain)\n"
+        );
+    }
+
+    #[test]
+    fn note_relative_markdown_links_stay_note_relative() {
+        let (dir, vault) = vault_with(&[
+            ("trip/day.md", ""),
+            ("trip/plan.md", "[day](day.md)\n"),
+            ("done/keep.md", ""),
+        ]);
+        vault
+            .rename_note_with_links("trip/day.md", "trip/monday.md", true)
+            .unwrap();
+        assert_eq!(read(&dir, "trip/plan.md"), "[day](monday.md)\n");
+        vault
+            .rename_note_with_links("trip/monday.md", "done/monday.md", true)
+            .unwrap();
+        assert_eq!(read(&dir, "trip/plan.md"), "[day](done/monday.md)\n");
+        // A moved note's own note-relative links follow it too.
+        let (dir, vault) = vault_with(&[
+            ("trip/plan.md", "[day](day.md) [[day]]\n"),
+            ("trip/day.md", ""),
+            ("done/keep.md", ""),
+        ]);
+        vault
+            .rename_note_with_links("trip/plan.md", "done/plan.md", true)
+            .unwrap();
+        assert_eq!(read(&dir, "done/plan.md"), "[day](trip/day.md) [[day]]\n");
+    }
+
+    #[test]
+    fn rename_leaves_links_that_still_work_and_fixes_ones_it_would_hijack() {
+        let (dir, vault) = vault_with(&[
+            ("draft.md", "---\naliases: [The Plan]\n---\n"),
+            ("deep/topic.md", "# Deep\n"),
+            ("index.md", "[[The Plan]] [[topic]]\n"),
+        ]);
+        let res = vault
+            .rename_note_with_links("draft.md", "topic.md", true)
+            .unwrap();
+        assert_eq!(res.updated_links, 1);
+        assert_eq!(read(&dir, "index.md"), "[[The Plan]] [[deep/topic]]\n");
+    }
+
+    #[test]
+    fn unclosed_brackets_and_stray_backticks_do_not_hide_later_links() {
+        let (dir, vault) = vault_with(&[
+            ("old.md", ""),
+            (
+                "index.md",
+                "a [[ typo\n\n5` tall [[old]]\n\n6` wide\n\n[x] [y](old.md\nz)\n",
+            ),
+        ]);
+        assert_eq!(vault.backlinks("old.md").unwrap().len(), 1);
+        let res = vault
+            .rename_note_with_links("old.md", "new.md", true)
+            .unwrap();
+        assert_eq!(res.updated_links, 1);
+        assert_eq!(
+            read(&dir, "index.md"),
+            "a [[ typo\n\n5` tall [[new]]\n\n6` wide\n\n[x] [y](old.md\nz)\n"
+        );
+    }
+
+    /// Root ignores the permission bits this relies on.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_updated_does_not_undo_the_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (dir, vault) = vault_with(&[
+            ("old.md", ""),
+            ("locked/a.md", "[[old]]\n"),
+            ("z.md", "[[old]]\n"),
+        ]);
+        let locked = dir.path().join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = vault.rename_note_with_links("old.md", "new.md", true);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = res.unwrap();
+        assert_eq!(res.note.relative_path, "new.md");
+        assert_eq!(res.failed_notes, vec!["locked/a.md"]);
+        assert_eq!(res.updated_notes, vec!["z.md"]);
+        assert_eq!(read(&dir, "z.md"), "[[new]]\n");
     }
 
     #[test]

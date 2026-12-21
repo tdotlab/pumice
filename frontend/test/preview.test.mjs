@@ -684,6 +684,24 @@ test('interactive task checkboxes report exact source lines and emit toggle even
   assert.equal(toggled[1].line, 8);
 });
 
+test('a checkbox never points at the line of another task', async () => {
+  const { container, pane } = await mountPreview({
+    resolveEmbed: (target) => (target === 'other' ? '- [ ] embedded' : null),
+  });
+  pane.render(
+    ['Text', '', '    - [ ] this is an indented code block', '', '- [ ] real', '- [x] done', '', '![[other]]'].join('\n'),
+    'notes/tasks.md',
+  );
+  const lineOf = (text) => {
+    const item = [...container.querySelectorAll('li')].find((li) => li.textContent.trim() === text);
+    return item.querySelector('.task-checkbox').getAttribute('data-task-line');
+  };
+  assert.equal(lineOf('real'), '5');
+  assert.equal(lineOf('done'), '6');
+  // The toggle writes to the open note, not to the embedded one.
+  assert.equal(lineOf('embedded'), null);
+});
+
 test('wikilinks parse heading, block, alias and resolved/unresolved classes', async () => {
   const { container, pane } = await mountPreview({
     isResolved: (target) => target.startsWith('Known'),

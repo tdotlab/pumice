@@ -318,14 +318,17 @@ export function createTabBar(options: TabBarOptions) {
       });
       el.append(closeBtn);
 
-      el.addEventListener('click', () => {
+      // Always report the click: the owner may still have another note open
+      // (a restored tab, or a switch that was cancelled).
+      const select = () => {
         if (state.activePath !== tab.path) {
           state = { ...state, activePath: tab.path };
           render();
           emitChange();
-          options.onSelect?.(tab.path);
         }
-      });
+        options.onSelect?.(tab.path);
+      };
+      el.addEventListener('click', select);
 
       // Middle-click closes tab.
       el.addEventListener('auxclick', ev => {
@@ -362,12 +365,7 @@ export function createTabBar(options: TabBarOptions) {
           void requestClose(tab.path);
         } else if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
-          if (state.activePath !== tab.path) {
-            state = { ...state, activePath: tab.path };
-            render();
-            emitChange();
-            options.onSelect?.(tab.path);
-          }
+          select();
         }
       });
 
@@ -432,8 +430,18 @@ export function createTabBar(options: TabBarOptions) {
     closeTab(path: string) {
       return requestClose(path);
     },
-    forceCloseTab(path: string) {
-      state = closeTabInState(state, path);
+    /** Close tabs whose notes are gone, without asking. */
+    removeTabs(matches: (path: string) => boolean) {
+      for (const tab of state.tabs.filter(t => matches(t.path))) {
+        state = closeTabInState(state, tab.path);
+      }
+      render();
+      emitChange();
+    },
+    /** Highlight the tab of the note that is really open, or none. */
+    setActive(path: string | null) {
+      if (state.activePath === path) return;
+      state = { ...state, activePath: state.tabs.some(t => t.path === path) ? path : null };
       render();
       emitChange();
     },
