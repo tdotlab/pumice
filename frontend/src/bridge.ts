@@ -129,6 +129,8 @@ export interface VaultChangedEvent {
 export interface LinkRefactorStats {
   updatedNotes?: string[];
   updatedLinks?: number;
+  /** Notes whose links could not be updated; the rename itself succeeded. */
+  failedNotes?: string[];
 }
 
 export interface VaultBridge {

@@ -346,6 +346,37 @@ test('frontmatter YAML parser and serializer preserve unknown fields, comments, 
   assert.match(out, /Body paragraph\.$/);
 });
 
+test('editing one property leaves every other frontmatter line as it was written', () => {
+  const md = [
+    '---',
+    '# who and when',
+    "title: 'Quoted title'",
+    'zip: 007',
+    'version: 1.10',
+    'tags: [a, "b, c"]',
+    'summary: |',
+    '  line one',
+    '',
+    '  line: two',
+    'people:',
+    '  - name: Ann',
+    '    role: lead',
+    'status: draft # until Friday',
+    'link: "[[Other note]]"',
+    '---',
+    'Body',
+  ].join('\n');
+  const parsed = parseFrontmatterYaml(md);
+
+  assert.equal(applyFrontmatterToMarkdown(md, parsed.entries, parsed.unknownLines), md);
+
+  const edited = parsed.entries.map((e) => (e.key === 'status' ? { ...e, value: 'final' } : e));
+  assert.equal(
+    applyFrontmatterToMarkdown(md, edited, parsed.unknownLines),
+    md.replace('status: draft #', 'status: final #'),
+  );
+});
+
 /* -------------------------------------------------------------------------- */
 /* Graph Layout & Filters                                                     */
 /* -------------------------------------------------------------------------- */

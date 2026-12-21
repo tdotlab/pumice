@@ -221,6 +221,7 @@ impl Session {
                 if update_links {
                     out["updatedNotes"] = json!(res.updated_notes);
                     out["updatedLinks"] = json!(res.updated_links);
+                    out["failedNotes"] = json!(res.failed_notes);
                 }
                 out
             }
@@ -243,6 +244,7 @@ impl Session {
                 if update_links {
                     out["updatedNotes"] = json!(res.updated_notes);
                     out["updatedLinks"] = json!(res.updated_links);
+                    out["failedNotes"] = json!(res.failed_notes);
                 }
                 out
             }
@@ -278,11 +280,12 @@ impl Session {
             return rejection;
         }
         self.with_vault(|v| match v.rename_folder_with_links(from, to, update_links) {
-            Ok((entry, updated_notes, updated_links)) => {
-                let mut out = json!({"ok":true,"folder":folder(entry)});
+            Ok(res) => {
+                let mut out = json!({"ok":true,"folder":folder(res.folder)});
                 if update_links {
-                    out["updatedNotes"] = json!(updated_notes);
-                    out["updatedLinks"] = json!(updated_links);
+                    out["updatedNotes"] = json!(res.updated_notes);
+                    out["updatedLinks"] = json!(res.updated_links);
+                    out["failedNotes"] = json!(res.failed_notes);
                 }
                 out
             }

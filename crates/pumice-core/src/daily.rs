@@ -49,7 +49,14 @@ impl Vault {
             }
             None => format_date_tokens(fmt, &now),
         };
-        let (_, folder_api) = self.ensure_dir_safe(folder.trim().trim_matches('/'))?;
+        // A format such as `YYYY/MM/YYYY-MM-DD` files notes into subfolders.
+        let folder = folder.trim().trim_matches('/');
+        let (folder, stem) = match stem.trim_matches('/').rsplit_once('/') {
+            Some((sub, name)) if folder.is_empty() => (sub.to_string(), name.to_string()),
+            Some((sub, name)) => (format!("{folder}/{sub}"), name.to_string()),
+            None => (folder.to_string(), stem),
+        };
+        let (_, folder_api) = self.ensure_dir_safe(&folder)?;
         let filename = if stem.to_ascii_lowercase().ends_with(".md") {
             stem.clone()
         } else {
@@ -270,6 +277,13 @@ mod tests {
             .unwrap();
         assert!(!second.created);
         assert_eq!(second.note.content, first.note.content);
+
+        let now = Local::now();
+        let nested = vault
+            .ensure_daily_note("Daily", Some("YYYY/MM/YYYY-MM-DD"), None, None)
+            .unwrap();
+        assert_eq!(nested.path, now.format("Daily/%Y/%m/%Y-%m-%d.md").to_string());
+        assert!(nested.note.content.starts_with(&now.format("# %Y-%m-%d\n").to_string()));
 
         let rendered = vault
             .read_template("templates/daily.md", Some("Retro"), None, None)

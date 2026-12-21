@@ -24,7 +24,20 @@ export interface PropertyEntry {
   key: string;
   value: PropertyValue;
   kind: 'text' | 'number' | 'boolean' | 'date' | 'list';
-  rawLine?: string;
+  /**
+   * How the entry was written. An entry that still has its original key and
+   * value is written back from these lines, so editing one property never
+   * reformats another.
+   */
+  source?: {
+    key: string;
+    value: PropertyValue;
+    lines: string[];
+    /** Unknown lines directly above the entry, to keep comments in place. */
+    before: string[];
+    /** Trailing `# comment`, kept when the value itself is edited. */
+    comment: string;
+  };
 }
 
 export interface ParsedFrontmatter {
@@ -143,82 +156,109 @@ export function parseFrontmatterYaml(markdown: string): ParsedFrontmatter {
   const entries: PropertyEntry[] = [];
   const unknownLines: string[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
+  let before: string[] = [];
+  const keep = (kept: string[]) => {
+    unknownLines.push(...kept);
+    before.push(...kept);
+  };
+
+  for (let i = 0; i < lines.length; ) {
     const line = lines[i];
-    if (line.trim() === '') continue;
-    if (line.trimStart().startsWith('#')) {
-      unknownLines.push(line);
+    const kv = /^([\p{L}\p{N}_.][\p{L}\p{N}_.\- ]*?):(?:\s+(.*))?$/u.exec(line);
+    if (!kv) {
+      keep([line]);
+      i += 1;
       continue;
     }
 
-    const kv = line.match(/^([A-Za-z0-9_.\- ]+?):\s*(.*)$/);
-    if (!kv || line.startsWith(' ') || line.startsWith('\t')) {
-      unknownLines.push(line);
+    // Everything indented below the key (or a `- ` list at its level) is part
+    // of its value; blank lines only when more of the value follows.
+    let end = i + 1;
+    for (let j = end; j < lines.length; j += 1) {
+      if (/^(?:\s+\S|- |-$)/.test(lines[j])) end = j + 1;
+      else if (lines[j].trim() !== '') break;
+    }
+    const { value: rawVal, comment } = splitYamlComment((kv[2] ?? '').trim());
+    if (/^[[{]/.test(rawVal) && !/[\]}]$/.test(rawVal)) {
+      // A flow collection may close at the left margin.
+      while (end < lines.length && !/[\]}]\s*(?:#.*)?$/.test(lines[end - 1])) end += 1;
+    }
+    const block = lines.slice(i, end);
+    const parsed = parseYamlValue(kv[1].trim(), rawVal, block.slice(1));
+    i = end;
+    if (!parsed) {
+      // Nested, multi-line or otherwise beyond this editor: keep verbatim.
+      keep(block);
       continue;
     }
-
     const key = kv[1].trim();
-    const rawVal = kv[2].trim();
-
-    // Block list (`key:\n  - a\n  - b`)
-    if (rawVal === '') {
-      const listItems: string[] = [];
-      let j = i + 1;
-      let isNested = false;
-      while (j < lines.length && (lines[j].startsWith('  ') || lines[j].startsWith('\t') || lines[j].trimStart().startsWith('- '))) {
-        const sub = lines[j].trim();
-        if (sub.startsWith('- ')) {
-          listItems.push(unquoteYamlScalar(sub.slice(2).trim()));
-        } else if (sub !== '') {
-          isNested = true;
-          break;
-        }
-        j++;
-      }
-      if (isNested) {
-        // Keep nested YAML objects verbatim in unknownLines.
-        unknownLines.push(line);
-        while (j < lines.length && (lines[j].startsWith('  ') || lines[j].startsWith('\t'))) {
-          j++;
-        }
-        for (let k = i + 1; k < j; k++) unknownLines.push(lines[k]);
-        i = j - 1;
-        continue;
-      }
-      if (listItems.length > 0) {
-        entries.push({ key, value: listItems, kind: 'list' });
-        i = j - 1;
-        continue;
-      }
-      entries.push({ key, value: '', kind: inferKindForKey(key, '') });
-      continue;
-    }
-
-    // Inline flow list (`[a, b, c]`)
-    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
-      const inner = rawVal.slice(1, -1).trim();
-      const listItems = inner === ''
-        ? []
-        : splitFlowList(inner).map(unquoteYamlScalar).filter(Boolean);
-      entries.push({ key, value: listItems, kind: 'list' });
-      continue;
-    }
-
-    const unquoted = unquoteYamlScalar(rawVal);
-    if (rawVal === 'true' || rawVal === 'false') {
-      entries.push({ key, value: rawVal === 'true', kind: 'boolean' });
-    } else if (ISO_DATE_RE.test(unquoted)) {
-      entries.push({ key, value: unquoted, kind: 'date' });
-    } else if (NUMBER_RE.test(rawVal) && rawVal === unquoted) {
-      entries.push({ key, value: Number(rawVal), kind: 'number' });
-    } else if (isListKey(key)) {
-      entries.push({ key, value: unquoted ? [unquoted] : [], kind: 'list' });
-    } else {
-      entries.push({ key, value: unquoted, kind: inferKindForKey(key, unquoted) });
-    }
+    entries.push({
+      key,
+      ...parsed,
+      source: {
+        key,
+        value: Array.isArray(parsed.value) ? [...parsed.value] : parsed.value,
+        lines: block,
+        before,
+        comment,
+      },
+    });
+    before = [];
   }
 
   return { hasFrontmatter: true, entries, body, eol, unknownLines };
+}
+
+/** Split `value # comment`; a `#` inside quotes or a word is not a comment. */
+function splitYamlComment(raw: string): { value: string; comment: string } {
+  if (raw.startsWith('#')) return { value: '', comment: ` ${raw}` };
+  const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(\s+#.*)?$/.exec(raw);
+  if (quoted) return { value: quoted[1], comment: quoted[2] ?? '' };
+  const plain = /^(.*?)(\s+#.*)$/.exec(raw);
+  return plain && !/["']/.test(raw) ? { value: plain[1], comment: plain[2] } : { value: raw, comment: '' };
+}
+
+/** `null` when the value needs more YAML than the property editor speaks. */
+function parseYamlValue(
+  key: string,
+  rawVal: string,
+  below: string[],
+): Pick<PropertyEntry, 'value' | 'kind'> | null {
+  if (rawVal === '') {
+    if (below.length === 0) return { value: '', kind: inferKindForKey(key, '') };
+    const items: string[] = [];
+    for (const line of below) {
+      const item = /^\s*- +(\S.*)$/.exec(line)?.[1].trim();
+      if (item === undefined || !isSimpleYamlScalar(item)) return null;
+      items.push(unquoteYamlScalar(item));
+    }
+    return { value: items, kind: 'list' };
+  }
+  if (below.length > 0) return null;
+
+  if (rawVal.startsWith('[')) {
+    if (!rawVal.endsWith(']')) return null;
+    const items = splitFlowList(rawVal.slice(1, -1).trim());
+    if (!items.every(isSimpleYamlScalar)) return null;
+    return { value: items.map(unquoteYamlScalar).filter(Boolean), kind: 'list' };
+  }
+  if (!isSimpleYamlScalar(rawVal)) return null;
+
+  const unquoted = unquoteYamlScalar(rawVal);
+  if (rawVal === 'true' || rawVal === 'false') return { value: rawVal === 'true', kind: 'boolean' };
+  if (ISO_DATE_RE.test(unquoted)) return { value: unquoted, kind: 'date' };
+  // `007` or `1.10` would come back as another number, so those stay text.
+  if (NUMBER_RE.test(rawVal) && String(Number(rawVal)) === rawVal) {
+    return { value: Number(rawVal), kind: 'number' };
+  }
+  if (isListKey(key)) return { value: unquoted ? [unquoted] : [], kind: 'list' };
+  return { value: unquoted, kind: inferKindForKey(key, unquoted) };
+}
+
+/** A complete quoted string, or a plain one with no YAML syntax in it. */
+function isSimpleYamlScalar(raw: string): boolean {
+  if (/^["']/.test(raw)) return /^(?:"(?:[^"\\]|\\["\\])*"|'(?:[^']|'')*')$/.test(raw);
+  return !/^[[\]{}&*!|>%@`,]|^[-?:](?:\s|$)|:(?:\s|$)|\s#/.test(raw);
 }
 
 function isListKey(key: string): boolean {
@@ -270,7 +310,7 @@ function unquoteYamlScalar(raw: string): string {
 
 function formatYamlScalar(value: string): string {
   if (value === '') return '""';
-  if (/^(true|false|null|~)$/i.test(value) || NUMBER_RE.test(value) || /[:#[\]{},&*?|>!%@`"'\\]|^\s|\s$/.test(value)) {
+  if (/^[-?](?:\s|$)|^(?:true|false|null|~)$/i.test(value) || NUMBER_RE.test(value) || /[:#[\]{},&*?|>!%@`"'\\]|^\s|\s$/.test(value)) {
     return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   }
   return value;
@@ -286,31 +326,40 @@ export function serializeFrontmatterYaml(
   eol: '\n' | '\r\n' = '\n',
 ): string {
   const lines: string[] = [];
+  const unknown = [...unknownLines];
   for (const entry of entries) {
+    const { source } = entry;
+    for (const raw of source?.before ?? []) {
+      const index = unknown.indexOf(raw);
+      if (index !== -1) lines.push(...unknown.splice(index, 1));
+    }
     const key = entry.key.trim();
     if (!key) continue;
+    if (source && key === source.key && JSON.stringify(entry.value) === JSON.stringify(source.value)) {
+      lines.push(...source.lines);
+      continue;
+    }
+    const comment = source?.comment ?? '';
     if (entry.kind === 'list' || Array.isArray(entry.value)) {
       const items = Array.isArray(entry.value) ? entry.value : [String(entry.value)];
       const clean = items.map(v => String(v).trim()).filter(Boolean);
       if (clean.length === 0) {
-        lines.push(`${key}: []`);
+        lines.push(`${key}: []${comment}`);
       } else {
-        lines.push(`${key}:`);
+        lines.push(`${key}:${comment}`);
         for (const item of clean) {
           lines.push(`  - ${formatYamlScalar(item)}`);
         }
       }
     } else if (entry.kind === 'boolean') {
-      lines.push(`${key}: ${entry.value ? 'true' : 'false'}`);
+      lines.push(`${key}: ${entry.value ? 'true' : 'false'}${comment}`);
     } else if (entry.kind === 'number') {
-      lines.push(`${key}: ${Number(entry.value)}`);
+      lines.push(`${key}: ${Number(entry.value)}${comment}`);
     } else {
-      lines.push(`${key}: ${formatYamlScalar(String(entry.value ?? ''))}`);
+      lines.push(`${key}: ${formatYamlScalar(String(entry.value ?? ''))}${comment}`);
     }
   }
-  for (const raw of unknownLines) {
-    lines.push(raw);
-  }
+  lines.push(...unknown);
   if (lines.length === 0) return '';
   return `---${eol}${lines.join(eol)}${eol}---${eol}`;
 }
@@ -328,6 +377,11 @@ export function applyFrontmatterToMarkdown(
   const block = serializeFrontmatterYaml(entries, keepUnknown, parsed.eol);
   if (!block) return parsed.body;
   return block + parsed.body;
+}
+
+/** The leading `---` block as text, or an empty string when there is none. */
+function frontmatterBlock(markdown: string): string {
+  return /^---\r?\n(?:[\s\S]*?\n)?(?:---|\.\.\.)(?=\r?\n|$)/.exec(markdown)?.[0] ?? '';
 }
 
 export interface InspectorPanelOptions {
@@ -348,6 +402,7 @@ export function createInspectorPanel(options: InspectorPanelOptions) {
   let headings: OutlineHeading[] = [];
   let propEntries: PropertyEntry[] = [];
   let unknownLines: string[] = [];
+  let shownFrontmatter: string | null = null;
 
   const tabButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-inspector-tab]'));
   const paneEls = Array.from(root.querySelectorAll<HTMLElement>('[data-inspector-pane]'));
@@ -563,7 +618,15 @@ export function createInspectorPanel(options: InspectorPanelOptions) {
       activeHeadingLine = line;
       renderOutline();
     },
+    /**
+     * Follow the note text. Without this the panel would write the properties
+     * the note had when it was opened over newer edits to its frontmatter.
+     */
+    syncPropertiesFromMarkdown(markdown: string) {
+      if (frontmatterBlock(markdown) !== shownFrontmatter) this.setPropertiesFromMarkdown(markdown);
+    },
     setPropertiesFromMarkdown(markdown: string) {
+      shownFrontmatter = frontmatterBlock(markdown);
       const parsed = parseFrontmatterYaml(markdown);
       propEntries = parsed.entries;
       unknownLines = parsed.unknownLines;

@@ -232,6 +232,29 @@ test('PumiceEditor preserves CRLF and LF line endings and warns on mixed endings
   });
 });
 
+test('text with LF breaks becomes separate lines in a CRLF note', async () => {
+  await withEditorDom((_doc, mount) => {
+    const editor = createPumiceEditor(mount, { initialDoc: 'one\r\n', mode: 'source' });
+    editor.replaceSelection('a\nb\n');
+    assert.equal(editor.getText(), 'a\r\nb\r\none\r\n');
+
+    editor.setDocument('x\r\ny\r\n', undefined, { preserveHistory: true });
+    assert.equal(editor.getText(), 'x\r\ny\r\n');
+    editor.destroy();
+  });
+});
+
+test('a Live Preview checkbox changes its own line after earlier lines were edited', async () => {
+  await withEditorDom((doc, mount) => {
+    const editor = createPumiceEditor(mount, { initialDoc: 'title\n\n- [ ] task\n\nend\n', mode: 'live' });
+    editor.replaceSelection('longer ');
+    const box = mount.querySelector('.cm-lp-checkbox');
+    box.dispatchEvent(new doc.defaultView.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    assert.equal(editor.getText(), 'longer title\n\n- [x] task\n\nend\n');
+    editor.destroy();
+  });
+});
+
 test('PumiceEditor supports mode switching, task toggling, replaceSelection, stats and scrollToLine', async () => {
   await withEditorDom((_doc, mount) => {
     const editor = new PumiceEditor();

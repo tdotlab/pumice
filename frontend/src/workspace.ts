@@ -11,7 +11,7 @@
  * dirty tracking, and close-guard state.
  */
 
-import type { VaultBridge, NoteSummary, TagInfo, VaultGraphPayload } from './bridge';
+import type { DraftRecord, VaultBridge, NoteSummary, TagInfo, VaultGraphPayload } from './bridge';
 import { createPumiceEditor, type PumiceEditor } from './editor';
 import { enhanceRenderedMarkdown, renderMarkdown, TASK_TOGGLE_EVENT } from './markdown';
 import { vaultImageSrc } from './asset-url';
@@ -41,6 +41,10 @@ import {
 import { displayPath } from './ui';
 
 const DRAFT_DEBOUNCE_MS = 1200;
+/** Longest stretch of steady typing that is not yet in the recovery draft. */
+const DRAFT_MAX_WAIT_MS = 5000;
+/** Default written by earlier builds; the core reads it as a literal name. */
+const BROKEN_DAILY_FORMAT = '%Y-%m-%d';
 const HOTKEYS_CONFIG = 'hotkeys.json';
 const SETTINGS_CONFIG = 'settings.json';
 const BOOKMARKS_CONFIG = 'bookmarks.json';
@@ -57,7 +61,7 @@ interface VaultPreferences {
 const DEFAULT_VAULT_PREFS: VaultPreferences = {
   attachmentFolder: 'attachments',
   dailyNotesFolder: 'Daily',
-  dailyNotesFormat: '%Y-%m-%d',
+  dailyNotesFormat: 'YYYY-MM-DD',
   templatesFolder: 'Templates',
   updateLinksOnRename: true,
 };
@@ -143,9 +147,22 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   let livePreviewActive = false;
   let syncingFromController = false;
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftWaitingSince = 0;
   let settingsWriteTimer: ReturnType<typeof setTimeout> | null = null;
   let selfWriteIgnoreUntil = 0;
+  let externalCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  // Config files that exist but could not be read: never write over them.
+  const unreadableConfigs = new Set<string>();
   let watcherUnlisten: (() => void) | null = null;
+
+  function writeConfig(name: string, data: unknown) {
+    if (!controller.getVault() || !api.writeConfig) return;
+    if (unreadableConfigs.has(name)) {
+      controller.setStatus(`.pumice/${name} could not be read, so Pumice is not saving over it. Fix or remove it, then reopen the vault.`, 'warning');
+      return;
+    }
+    void api.writeConfig(name, data);
+  }
 
   function markSelfWrite(windowMs = 1500) {
     selfWriteIgnoreUntil = Math.max(selfWriteIgnoreUntil, Date.now() + windowMs);
@@ -181,7 +198,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         if (settingsWriteTimer) clearTimeout(settingsWriteTimer);
         settingsWriteTimer = setTimeout(() => {
           settingsWriteTimer = null;
-          void api.writeConfig?.(SETTINGS_CONFIG, { appearance: theme.getSettings(), vaultPrefs });
+          writeConfig(SETTINGS_CONFIG, { appearance: theme.getSettings(), vaultPrefs });
         }, 250);
       }
       if (controller.getState().mode !== 'source') {
@@ -243,10 +260,15 @@ export function createWorkspace({ document, window, api, controller }: Workspace
           return true;
         },
         onSelect: (path) => {
-          void controller.openNote(path);
+          void openFromTab(path);
         },
-        onClose: (_path) => {
-          persistWorkspace();
+        onClose: (path, nextActive) => {
+          if (controller.getActiveNote()?.path === path) {
+            // `beforeClose` already settled unsaved edits.
+            void api.clearDraft?.(path);
+            controller.closeNote();
+          }
+          void openFromTab(nextActive);
         },
         onNewTab: () => {
           controller.openPathDialog('create');
@@ -261,9 +283,18 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       })
     : null;
 
+  /**
+   * Show the note of the active tab. When the switch is refused (unsaved edits
+   * kept, or the file is gone) the highlight goes back to the note that is
+   * still in the editor, so typing never lands in another note than it seems.
+   */
+  async function openFromTab(path: string | null) {
+    if (path !== null && controller.getActiveNote()?.path !== path) await controller.openNote(path);
+    tabBar?.setActive(controller.getActiveNote()?.path ?? null);
+  }
+
   function persistWorkspace() {
-    if (!tabBar || !controller.getVault() || !api.writeConfig) return;
-    void api.writeConfig(WORKSPACE_CONFIG, tabBar.serialize());
+    if (tabBar) writeConfig(WORKSPACE_CONFIG, tabBar.serialize());
   }
 
   // ---- Tags & Bookmarks panes -----------------------------------------------
@@ -298,9 +329,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         },
         onChange: (next) => {
           bookmarks = next;
-          if (controller.getVault() && api.writeConfig) {
-            void api.writeConfig(BOOKMARKS_CONFIG, JSON.parse(serializeBookmarks(bookmarks)));
-          }
+          writeConfig(BOOKMARKS_CONFIG, JSON.parse(serializeBookmarks(bookmarks)));
         },
       })
     : null;
@@ -325,7 +354,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
           const currentText = getCurrentText();
           const updated = applyFrontmatterToMarkdown(currentText, entries, unknownLines);
           if (updated !== currentText) {
-            applyTextUpdate(updated, { preserveHistory: true, preserveSelection: true });
+            applyTextUpdate(updated, { preserveHistory: true, preserveSelection: true, fromProperties: true });
           }
         },
         onTabChange: (tab) => {
@@ -342,7 +371,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
 
   function applyTextUpdate(
     nextText: string,
-    options: { preserveHistory?: boolean; preserveSelection?: boolean } = {},
+    options: { preserveHistory?: boolean; preserveSelection?: boolean; fromProperties?: boolean } = {},
   ) {
     syncingFromController = true;
     try {
@@ -352,6 +381,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       syncingFromController = false;
     }
     inspector?.setMarkdownForOutline(nextText);
+    if (!options.fromProperties) inspector?.syncPropertiesFromMarkdown(nextText);
     scheduleDraftSave();
   }
 
@@ -371,6 +401,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         if (syncingFromController) return;
         controller.setDraftText(text, { triggerInput: true });
         inspector?.setMarkdownForOutline(text);
+        inspector?.syncPropertiesFromMarkdown(text);
         scheduleDraftSave();
       },
       onStatsChange: (stats) => {
@@ -490,7 +521,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         theme: theme.getResolvedTheme(),
       });
       // Populate embed cache opportunistically when embeds appear.
-      const embeds = Array.from(container.querySelectorAll('[data-embed-missing], .markdown-embed[data-embed-target]'));
+      const embeds = Array.from(container.querySelectorAll('.md-embed-unresolved[data-embed-target]'));
       if (embeds.length > 0 && notePath) {
         for (const el of embeds) {
           const target = el.getAttribute('data-embed-target');
@@ -548,23 +579,47 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   }
 
   // ---- Recovery draft journal -----------------------------------------------
+  function cancelDraftSave() {
+    if (draftTimer) clearTimeout(draftTimer);
+    draftTimer = null;
+    draftWaitingSince = 0;
+  }
+
+  function saveDraftNow() {
+    const active = controller.getActiveNote();
+    if (!active || !controller.getState().dirty) return;
+    void api.saveDraft?.(active.path, getCurrentText(), active.version);
+  }
+
   function scheduleDraftSave() {
     if (!api.saveDraft) return;
+    const now = Date.now();
     if (draftTimer) clearTimeout(draftTimer);
+    else draftWaitingSince = now;
+    const wait = Math.min(DRAFT_DEBOUNCE_MS, draftWaitingSince + DRAFT_MAX_WAIT_MS - now);
     draftTimer = setTimeout(() => {
-      draftTimer = null;
-      const active = controller.getActiveNote();
-      if (!active || !controller.getState().dirty) return;
-      void api.saveDraft!(active.path, getCurrentText(), active.version);
-    }, DRAFT_DEBOUNCE_MS);
+      cancelDraftSave();
+      saveDraftNow();
+    }, Math.max(0, wait));
+  }
+
+  /** Drafts are stored by note path, so they have to follow a rename. */
+  async function moveDraft(from: string, to: string) {
+    if (!api.loadDraft || !api.saveDraft) return;
+    const found = await api.loadDraft(from);
+    if (!found?.ok || !found.draft) return;
+    const { content, baseVersion } = found.draft;
+    const moved = await api.saveDraft(to, content, baseVersion);
+    if (moved?.ok) await api.clearDraft?.(from);
   }
 
   async function checkRecoveryDraft(notePath: string, currentVersion: string) {
-    if (!api.loadDraft) return;
+    if (!api.loadDraft || !modals) return;
     const res = await api.loadDraft(notePath);
     if (!res?.ok || !res.draft) return;
     const draft = res.draft;
-    if (controller.getActiveNote()?.path !== notePath) return;
+    const isCurrent = () => controller.getActiveNote()?.path === notePath;
+    if (!isCurrent()) return;
     if (draft.content === getCurrentText()) {
       void api.clearDraft?.(notePath);
       return;
@@ -572,35 +627,70 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     const staleNote = draft.baseVersion && draft.baseVersion !== currentVersion
       ? ' (note changed on disk since the draft was saved)'
       : '';
-    const restore = modals
-      ? await modals.openConfirmDialog({
-          title: 'Recover unsaved draft?',
-          message: `Pumice found a crash-recovery draft for “${displayPath(notePath)}”${staleNote}. Restore it into the editor?`,
-          confirmLabel: 'Restore draft',
-          cancelLabel: 'Discard draft',
-        })
-      : false;
-    if (restore && controller.getActiveNote()?.path === notePath) {
-      applyTextUpdate(draft.content);
-      controller.setStatus(`Restored recovery draft for ${displayPath(notePath)}`, 'warning');
-    } else {
+    const restore = await modals.openConfirmDialog({
+      title: 'Recover unsaved draft?',
+      message: `Pumice found a crash-recovery draft for “${displayPath(notePath)}”${staleNote}. Restore it into the editor?`,
+      confirmLabel: 'Restore draft',
+      cancelLabel: 'Discard draft',
+    });
+    if (!restore) {
       void api.clearDraft?.(notePath);
+    } else if (isCurrent()) {
+      applyTextUpdate(draft.content, { preserveHistory: true });
+      controller.setStatus(`Restored recovery draft for ${displayPath(notePath)}`, 'warning');
+    }
+  }
+
+  /** A draft whose note is gone cannot be reached by opening it: offer a copy. */
+  async function offerOrphanDrafts(drafts: DraftRecord[]) {
+    if (!modals) return;
+    for (const draft of drafts) {
+      const name = stripExt(draft.path.slice(draft.path.lastIndexOf('/') + 1));
+      const target = `${name} (recovered).md`;
+      const accepted = await modals.openConfirmDialog({
+        title: 'Recover draft of a missing note?',
+        message: `“${displayPath(draft.path)}” is no longer in this vault, but unsaved text for it is. Save it as “${target}”?`,
+        confirmLabel: 'Save as a note',
+        cancelLabel: 'Discard draft',
+      });
+      if (accepted) {
+        const created = await api.createNote(target, draft.content);
+        if (!created?.ok) {
+          controller.setStatus(`Could not save ${target}. The draft was kept.`, 'error');
+          continue;
+        }
+        await controller.refreshFileList();
+      }
+      await api.clearDraft?.(draft.path);
     }
   }
 
   // ---- Vault metadata loaders -----------------------------------------------
   async function loadVaultConfigs() {
-    if (!controller.getVault() || !api.readConfig) return;
+    const vault = controller.getVault();
+    if (!vault || !api.readConfig) return;
     const [settingsRes, hotkeysRes, bookmarksRes, workspaceRes] = await Promise.all([
       api.readConfig(SETTINGS_CONFIG),
       api.readConfig(HOTKEYS_CONFIG),
       api.readConfig(BOOKMARKS_CONFIG),
       api.readConfig(WORKSPACE_CONFIG),
     ]);
+    if (controller.getVault()?.root !== vault.root) return;
+    for (const [name, res] of Object.entries({
+      [SETTINGS_CONFIG]: settingsRes,
+      [HOTKEYS_CONFIG]: hotkeysRes,
+      [BOOKMARKS_CONFIG]: bookmarksRes,
+      [WORKSPACE_CONFIG]: workspaceRes,
+    })) {
+      if (!res?.ok) unreadableConfigs.add(name);
+    }
     if (settingsRes?.ok && settingsRes.data && typeof settingsRes.data === 'object') {
       const data = settingsRes.data as { appearance?: Partial<AppearanceSettings>; vaultPrefs?: Partial<VaultPreferences> };
-      if (data.appearance) theme.update(data.appearance);
       if (data.vaultPrefs) vaultPrefs = { ...DEFAULT_VAULT_PREFS, ...data.vaultPrefs };
+      if (vaultPrefs.dailyNotesFormat === BROKEN_DAILY_FORMAT) {
+        vaultPrefs.dailyNotesFormat = DEFAULT_VAULT_PREFS.dailyNotesFormat;
+      }
+      if (data.appearance) theme.update(data.appearance);
     }
     if (hotkeysRes?.ok && Array.isArray(hotkeysRes.data)) {
       hotkeys = hotkeysRes.data as HotkeyBinding[];
@@ -614,17 +704,25 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       const raw = workspaceRes.data as { version?: number; tabs?: Array<{ path: string; pinned?: boolean }>; activePath?: string | null; split?: 'none' | 'horizontal' | 'vertical' };
       const prunedTabs = Array.isArray(raw.tabs) ? raw.tabs.filter((t) => t && files.has(t.path)) : [];
       const prunedActive = raw.activePath && files.has(raw.activePath) ? raw.activePath : prunedTabs[0]?.path ?? null;
-      tabBar.restore({ version: 1, tabs: prunedTabs, activePath: prunedActive, split: raw.split });
+      if (!controller.getActiveNote()) {
+        tabBar.restore({ version: 1, tabs: prunedTabs, activePath: prunedActive, split: raw.split });
+        await openFromTab(prunedActive);
+      }
     }
     // Check for orphaned crash-recovery drafts and surface a clear status hint.
     if (api.listDrafts) {
       void api.listDrafts().then((res) => {
         if (res?.ok && Array.isArray(res.drafts) && res.drafts.length > 0) {
-          const count = res.drafts.length;
-          controller.setStatus(
-            `${count} unsaved recovery ${count === 1 ? 'draft' : 'drafts'} available — open the note to restore.`,
-            'warning',
-          );
+          const files = new Set(((controller.getVault()?.files ?? []) as NoteSummary[]).map((f) => f.path));
+          const orphans = res.drafts.filter((draft) => !files.has(draft.path));
+          const count = res.drafts.length - orphans.length;
+          if (count > 0) {
+            controller.setStatus(
+              `${count} unsaved recovery ${count === 1 ? 'draft' : 'drafts'} available — open the note to restore.`,
+              'warning',
+            );
+          }
+          if (!modals?.isOpen()) void offerOrphanDrafts(orphans);
         }
       });
     }
@@ -668,13 +766,18 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   }
 
   // ---- Sidebar rail switching & layout toggles ------------------------------
-  function switchSidebarPane(pane: 'files' | 'search' | 'tags' | 'bookmarks') {
-    activeSidebarPane = pane;
-    if (!sidebarOpen) setSidebarOpen(true);
+  function showActivePane() {
+    const pane = activeSidebarPane;
     if (fileListEl) fileListEl.hidden = pane !== 'files' || !controller.getVault();
     if (searchFormEl) searchFormEl.hidden = pane !== 'search' || !controller.getVault();
     if (tagsPaneHost) tagsPaneHost.hidden = pane !== 'tags';
     if (bookmarksPaneHost) bookmarksPaneHost.hidden = pane !== 'bookmarks';
+  }
+
+  function switchSidebarPane(pane: 'files' | 'search' | 'tags' | 'bookmarks') {
+    activeSidebarPane = pane;
+    if (!sidebarOpen) setSidebarOpen(true);
+    showActivePane();
     for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('[data-rail-pane]'))) {
       const active = btn.dataset.railPane === pane;
       btn.classList.toggle('is-active', active);
@@ -898,9 +1001,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     });
     bookmarks = res.bookmarks;
     bookmarksPane?.setBookmarks(bookmarks);
-    if (api.writeConfig) {
-      void api.writeConfig(BOOKMARKS_CONFIG, JSON.parse(serializeBookmarks(bookmarks)));
-    }
+    writeConfig(BOOKMARKS_CONFIG, JSON.parse(serializeBookmarks(bookmarks)));
     controller.setStatus(res.added ? `Bookmarked ${displayPath(active.path)}` : `Removed bookmark for ${displayPath(active.path)}`, 'ready');
   }
 
@@ -941,7 +1042,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
             dailyNotesFormat: hints.dailyNotesFormat ?? vaultPrefs.dailyNotesFormat,
             templatesFolder: hints.templatesFolder ?? vaultPrefs.templatesFolder,
           };
-          void api.writeConfig?.(SETTINGS_CONFIG, { appearance: theme.getSettings(), vaultPrefs });
+          writeConfig(SETTINGS_CONFIG, { appearance: theme.getSettings(), vaultPrefs });
           controller.setStatus('Imported folder defaults into .pumice/settings.json', 'ready');
           btn.disabled = true;
           btn.textContent = 'Imported';
@@ -963,9 +1064,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       bindings: hotkeys,
       onSave: (next) => {
         hotkeys = next;
-        if (controller.getVault() && api.writeConfig) {
-          void api.writeConfig(HOTKEYS_CONFIG, hotkeys);
-        }
+        writeConfig(HOTKEYS_CONFIG, hotkeys);
         controller.setStatus('Saved hotkey bindings', 'ready');
       },
       onReset: () => DEFAULT_HOTKEYS.map((b) => ({ ...b })),
@@ -1054,11 +1153,36 @@ export function createWorkspace({ document, window, api, controller }: Workspace
     updateThemeButtonTitle();
   });
   viewLiveBtn?.addEventListener('click', () => setWorkspaceMode('live'));
+  // The controller handles this button too, but it knows nothing of Live mode.
+  q('view-source-button')?.addEventListener('click', () => setWorkspaceMode('source'));
   collapseAllBtn?.addEventListener('click', () => {
     for (const toggle of Array.from(document.querySelectorAll<HTMLButtonElement>('button.folder-toggle'))) {
       if (toggle.getAttribute('aria-expanded') === 'true') toggle.click();
     }
   });
+
+  /** Empty the visible editor once the controller has no open note. */
+  function clearEditor() {
+    if (controller.getActiveNote()) return;
+    syncingFromController = true;
+    try {
+      cmEditor?.setNotePath(null);
+      cmEditor?.setDocument('');
+    } finally {
+      syncingFromController = false;
+    }
+    updateBreadcrumbs(null);
+    inspector?.setMarkdownForOutline('');
+    inspector?.setPropertiesFromMarkdown('');
+    syncEditorVisibility();
+  }
+
+  /** Drop the tabs of deleted notes and show whichever tab is left active. */
+  function forgetNotes(matches: (path: string) => boolean) {
+    tabBar?.removeTabs(matches);
+    clearEditor();
+    void openFromTab(tabBar?.getState().activePath ?? null);
+  }
 
   // ---- Subscribe to vault-ui lifecycle events -------------------------------
   mountCodeMirror();
@@ -1068,6 +1192,17 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       if (collapseAllBtn) collapseAllBtn.disabled = false;
       switchSidebarPane(activeSidebarPane);
       embedCache.clear();
+      // Nothing of the previous vault may be shown in, or saved to, this one.
+      cancelDraftSave();
+      if (settingsWriteTimer) { clearTimeout(settingsWriteTimer); settingsWriteTimer = null; }
+      unreadableConfigs.clear();
+      vaultPrefs = { ...DEFAULT_VAULT_PREFS };
+      hotkeys = DEFAULT_HOTKEYS.map((b) => ({ ...b }));
+      bookmarks = [];
+      bookmarksPane?.setBookmarks(bookmarks);
+      tabBar?.restore({ version: 1, tabs: [], activePath: null });
+      cachedTags = [];
+      clearEditor();
       void loadVaultConfigs();
       void refreshTags();
       void refreshGraph();
@@ -1079,12 +1214,15 @@ export function createWorkspace({ document, window, api, controller }: Workspace
           void controller.refreshFileList();
           void refreshTags();
           if (inspector?.getActiveTab() === 'graph') void refreshGraph();
-          // Suppress false conflict/reload echoes from Pumice's own saves/renames.
-          if (Date.now() < selfWriteIgnoreUntil) return;
           const active = controller.getActiveNote();
-          if (active && (payload.rescan || payload.paths.includes(active.path))) {
+          if (!active || !(payload.rescan || payload.paths.includes(active.path))) return;
+          // Pumice's own saves and renames echo here. Check a little later
+          // instead of never: another program may have written as well.
+          if (externalCheckTimer) clearTimeout(externalCheckTimer);
+          externalCheckTimer = setTimeout(() => {
+            externalCheckTimer = null;
             void controller.checkForExternalChange();
-          }
+          }, Math.max(0, selfWriteIgnoreUntil - Date.now()));
         }).then((fn) => { watcherUnlisten = fn; });
       }
     } else if (ev.type === 'note-applied') {
@@ -1109,19 +1247,19 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       if (note) {
         markSelfWrite();
         invalidateEmbedCache(note.path);
-        if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
-        void api.clearDraft?.(note.path);
-        tabBar?.setDirty(note.path, false);
+        cancelDraftSave();
+        // Text typed while the save was running is still only in the editor.
+        const stillDirty = controller.getState().dirty;
+        if (stillDirty) saveDraftNow();
+        else void api.clearDraft?.(note.path);
+        tabBar?.setDirty(note.path, stillDirty);
         void refreshTags();
         if (inspector?.getActiveTab() === 'graph') void refreshGraph();
       }
     } else if (ev.type === 'dirty-changed') {
       const { path, dirty } = ev.detail ?? {};
       if (path) tabBar?.setDirty(path, Boolean(dirty));
-      if (!dirty && draftTimer) {
-        clearTimeout(draftTimer);
-        draftTimer = null;
-      }
+      if (!dirty) cancelDraftSave();
     } else if (ev.type === 'note-renamed') {
       const { from, to } = ev.detail ?? {};
       if (from && to) {
@@ -1129,6 +1267,9 @@ export function createWorkspace({ document, window, api, controller }: Workspace
         invalidateEmbedCache(from);
         invalidateEmbedCache(to);
         tabBar?.renamePath(from, to);
+        void moveDraft(from, to).then(() => {
+          if (controller.getActiveNote()?.path === to) saveDraftNow();
+        });
         updateBreadcrumbs(controller.getActiveNote()?.path ?? null);
         cmEditor?.setNotePath(controller.getActiveNote()?.path ?? null);
         void refreshTags();
@@ -1145,6 +1286,12 @@ export function createWorkspace({ document, window, api, controller }: Workspace
             tabBar?.renamePath(tab.path, `${to}${tab.path.slice(from.length)}`);
           }
         }
+        void api.listDrafts?.().then(async (res) => {
+          if (!res?.ok || !Array.isArray(res.drafts)) return;
+          for (const draft of res.drafts) {
+            if (draft.path.startsWith(`${from}/`)) await moveDraft(draft.path, `${to}${draft.path.slice(from.length)}`);
+          }
+        });
         updateBreadcrumbs(controller.getActiveNote()?.path ?? null);
         cmEditor?.setNotePath(controller.getActiveNote()?.path ?? null);
         void refreshTags();
@@ -1155,11 +1302,7 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       if (path) {
         markSelfWrite(2000);
         invalidateEmbedCache();
-        const activeTabs = tabBar?.getState().tabs ?? [];
-        for (const tab of activeTabs) {
-          if (tab.path.startsWith(`${path}/`)) tabBar?.closeTab(tab.path);
-        }
-        syncEditorVisibility();
+        forgetNotes((notePath) => notePath.startsWith(`${path}/`));
         void refreshTags();
         void refreshGraph();
       }
@@ -1168,15 +1311,22 @@ export function createWorkspace({ document, window, api, controller }: Workspace
       if (path) {
         markSelfWrite(2000);
         invalidateEmbedCache(path);
-        tabBar?.closeTab(path);
+        void api.clearDraft?.(path);
+        forgetNotes((notePath) => notePath === path);
       }
-      syncEditorVisibility();
       void refreshTags();
       void refreshGraph();
+    } else if (ev.type === 'note-closed') {
+      clearEditor();
     } else if (ev.type === 'mode-changed') {
-      if (ev.detail?.mode !== 'source') livePreviewActive = false;
+      if (ev.detail?.mode !== 'source' && livePreviewActive) {
+        livePreviewActive = false;
+        cmEditor?.setMode('source');
+      }
       syncEditorVisibility();
     } else if (ev.type === 'list-refreshed') {
+      // Rendering the file list also unhides it, whichever pane is showing.
+      showActivePane();
       if (activeSidebarPane === 'tags') void refreshTags();
     }
   });
@@ -1186,7 +1336,8 @@ export function createWorkspace({ document, window, api, controller }: Workspace
   return {
     destroy() {
       unsubscribe();
-      if (draftTimer) clearTimeout(draftTimer);
+      cancelDraftSave();
+      if (externalCheckTimer) clearTimeout(externalCheckTimer);
       if (settingsWriteTimer) clearTimeout(settingsWriteTimer);
       if (watcherUnlisten) watcherUnlisten();
       document.removeEventListener('keydown', handleGlobalKeydown);

@@ -161,7 +161,11 @@ function buildLivePreviewDecorations(
   const notePath = callbacks.getNotePath();
 
   const toggleTask = (lineNumber: number, nextChecked: boolean) => {
-    const line = doc.line(lineNumber);
+    // CodeMirror keeps an equal checkbox (and this closure) across edits, so
+    // look the line up in the document of the click, not of the last build.
+    const current = view.state.doc;
+    if (lineNumber > current.lines) return;
+    const line = current.line(lineNumber);
     const match = TASK_RE.exec(line.text);
     if (!match) return;
     const bracketFrom = line.from + match[1].length + 1;

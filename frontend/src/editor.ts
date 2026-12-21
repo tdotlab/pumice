@@ -178,7 +178,6 @@ export class PumiceEditor {
 
   private readonly modeCompartment = new Compartment();
   private readonly lineNumbersCompartment = new Compartment();
-  private readonly lineSeparatorCompartment = new Compartment();
   private readonly readOnlyCompartment = new Compartment();
 
   mount(parent: HTMLElement, options: PumiceEditorOptions = {}): void {
@@ -231,10 +230,14 @@ export class PumiceEditor {
       }
     });
 
+    // `EditorState.lineSeparator` stays unset on purpose. Setting it makes
+    // CodeMirror split pasted or inserted text on that separator only, so LF
+    // text pasted into a CRLF note would land on one line. `getText()` puts
+    // the note's own endings back.
     return [
-      this.lineSeparatorCompartment.of(
-        EditorState.lineSeparator.of(lineSeparatorFor(this.lineEnding)),
-      ),
+      // The desktop CSP refuses the <style> elements CodeMirror adds, and with
+      // them the whole editor layout, unless they carry the page's nonce.
+      EditorView.cspNonce.of(document.querySelector<HTMLStyleElement>('style[nonce]')?.nonce ?? ''),
       this.lineNumbersCompartment.of(
         this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
       ),
@@ -303,12 +306,10 @@ export class PumiceEditor {
       if (options.preserveHistory) {
         const currentLen = this.view.state.doc.length;
         const prevAnchor = this.view.state.selection.main.anchor;
-        const nextAnchor = options.preserveSelection ? Math.min(prevAnchor, source.length) : 0;
+        const insert = this.view.state.toText(source);
+        const nextAnchor = options.preserveSelection ? Math.min(prevAnchor, insert.length) : 0;
         this.view.dispatch({
-          changes: { from: 0, to: currentLen, insert: source },
-          effects: this.lineSeparatorCompartment.reconfigure(
-            EditorState.lineSeparator.of(lineSeparatorFor(this.lineEnding)),
-          ),
+          changes: { from: 0, to: currentLen, insert },
           selection: { anchor: nextAnchor },
         });
       } else {

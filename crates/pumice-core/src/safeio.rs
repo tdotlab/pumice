@@ -157,6 +157,12 @@ pub(crate) fn is_file(st: &libc::stat) -> bool {
     (st.st_mode as libc::mode_t) & libc::S_IFMT == libc::S_IFREG
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's exchanges fail the way an old filesystem would.
+    pub(crate) static REFUSE_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A pinned directory descriptor inside the vault.
 ///
 /// The descriptor never follows symlinks when it is created and is only ever
@@ -314,6 +320,10 @@ impl Dir {
         to: &OsStr,
         flags: libc::c_uint,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        if flags == libc::RENAME_EXCHANGE && REFUSE_EXCHANGE.with(|flag| flag.get()) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         let from_c = cstr(from)?;
         let to_c = cstr(to)?;
         check(unsafe {
